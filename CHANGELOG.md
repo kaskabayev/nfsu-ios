@@ -29,6 +29,7 @@ tree keeps its own renderer file and does not have them yet:
 
 ## NFSU1 (iOS and Linux)
 
+- u1-11: test build. `RECOMP_VK_INSTANCE=3` turns draw merging (instancing) on and off per `[cpu]` window, to measure what draw calls cost in power.
 - u1-10: the Vulkan renderer pushes the seven descriptors of a draw in one call (a descriptor update template). MoltenVK copies them as one block; before, it allocated and freed memory seven times per draw call (about 1300 to 1650 draw calls per frame in a race). `RECOMP_VK_PUSH_TEMPLATE=0` restores the old way, 2 alternates it with the old way per `[cpu]` window (A/B).
 - u1-9: cars keep their detailed models about 7.5 times as far away at the 1.5x render scale, as in NFSU2 v34j. NFSU1 has one size table (120/45/20 pixels at 640x480). `NFSU2_CAR_LOD` sets the factor (default 5, 0 = the game's sizes). The switch still has no cross-fade: it happens farther away and is smaller on screen.
 - u1-8: less CPU work per frame. The 4x4 matrix multiply (23% of the game thread) and the float-to-integer routine run as native C (`NFSU1_NATIVE_MAT=0`, `NFSU1_NATIVE_FTOL=0` or `RECOMP_NATIVE=0` turn them off; `RECOMP_NATIVE_CHECK=1` compares them with the lifted code); the bulk pushbuffer path is on (`RECOMP_PB_RUN=0` turns it off). Linux race: game thread 9.1 to 7.0 ms per frame. The renderer changes of NFSU2 v34g.

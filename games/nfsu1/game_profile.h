@@ -28,8 +28,8 @@
 #define NFSU_IOS_DATA_FOLDERS       { "NFSU1-data", "game", "nfsu1", "NFSU1" }
 
 /* Launch screen and log banner. */
-#define NFSU_BUILD_TAG      "u1-10"
-#define NFSU_BUILD_NOTE     "u1-9 + one descriptor push per draw"
+#define NFSU_BUILD_TAG      "u1-11"
+#define NFSU_BUILD_NOTE     "u1-10 + instancing A/B (RECOMP_VK_INSTANCE=3)"
 
 /* The disc this build expects. These values belong to the gen/ the binary was
  * built from (the XBE the lifter read), so they must change together with it:

@@ -4891,7 +4891,7 @@ static struct {
     uint32_t    *idx;
     size_t       idx_cap;
 } s_pend;
-static int s_inst_on = -1, s_inst_alt;
+static int s_inst_on = -1, s_inst_alt, s_inst_win;
 static uint32_t s_st_draws, s_st_calls, s_st_inst;
 static uint64_t s_st_verts, s_st_idx;
 
@@ -5040,8 +5040,20 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
                  && VK_CONST_SIZE % s_ubo_align == 0;
         if (s_inst_on && e && *e == '2')
             s_inst_alt = 1;                     /* debug: every other frame */
-        fprintf(stderr, "  [VK] instancing %s (uniform range %u, alignment %u)\n",
-                s_inst_on ? "on" : "off", s_ubo_range, (unsigned)s_ubo_align);
+        if (s_inst_on && e && *e == '3') {      /* A/B: on in even [cpu] windows */
+            s_inst_win = 1;
+            xbox_cpu_ab_name("instancing");
+            if (s_push_mode == 2) {             /* both A/Bs use the window parity */
+                s_push_mode = 1;
+                fprintf(stderr, "  [VK] RECOMP_VK_PUSH_TEMPLATE=2 ignored: RECOMP_VK_INSTANCE=3 owns the [cpu] A/B\n");
+            }
+        }
+        if (s_inst_win)
+            fprintf(stderr, "  [VK] instancing A/B per [cpu] window (RECOMP_VK_INSTANCE=3) (uniform range %u, alignment %u)\n",
+                    s_ubo_range, (unsigned)s_ubo_align);
+        else
+            fprintf(stderr, "  [VK] instancing %s (uniform range %u, alignment %u)\n",
+                    s_inst_on ? "on" : "off", s_ubo_range, (unsigned)s_ubo_align);
     }
     s_st_draws++;
     s_st_verts += b->vertex_count;
@@ -5527,6 +5539,8 @@ static void vk_flip(void)
     }
     if (s_inst_alt)
         s_inst_on = s_frame & 1;
+    else if (s_inst_win)
+        s_inst_on = !(xbox_cpu_window & 1);
     {
         static int st = -1;
         static uint32_t st_frame, st_cl_passes, st_cl_folded, st_hoist, st_inline, st_tile_big;
