@@ -571,8 +571,92 @@ static void swap_pre(uint32_t slot)
     }
 }
 
+/* ── Car model LOD ───────────────────────────────────────────
+ *
+ * The car renderers pick a model LOD (A..D) from the car's size on screen:
+ * sub_00121900 gives a radius-3 sphere's size in guest pixels, and sub_001298F0
+ * steps the LOD down while that size is below the next entry of one table that
+ * ends in 0.0: 120/45/20 at 0x2047F4. Its three callers (0x12C097, 0x12C643,
+ * 0x12C752) all use it. Those are 640x480 pixels: at render scale s one LOD step
+ * covers s times the screen pixels it did on the Xbox, so the model switch is
+ * easier to see. The entries are divided by s * k (NFSU2_CAR_LOD=k, default 5,
+ * 0 = the game's table, at most 16), so each switch happens about s * k times
+ * farther away (the size goes as 1 / (distance - 3 m), so a little less near
+ * the car). The engine has no cross-fade: the switch moves farther away, it
+ * does not go away. NFSU2_CAR_LOD_AB=1 gives the game's table on every other
+ * frame (A/B dumps).
+ */
+#define CAR_LOD_TABLE   0x2047F4u
+#define CAR_LOD_DEFAULT 5.0
+#define CAR_LOD_LOG     4               /* table change lines, at most */
+
+#ifdef NFSU2_VULKAN
+extern volatile int nv2a_vk_scale_pct;
+#endif
+
+static double car_lod_scale(void)
+{
+    static double g = -1.0;
+#ifdef NFSU2_VULKAN
+    if (nv2a_vk_scale_pct >= 50)
+        return nv2a_vk_scale_pct / 100.0;
+#endif
+    if (g < 0.0) {
+        const char *e = getenv("RECOMP_GL_SCALE");
+        g = e ? strtod(e, NULL) : 1.0;
+        if (!(g > 0.0)) g = 1.0;
+        g = g < 0.5 ? 0.5 : g > 4.0 ? 4.0 : g;
+    }
+    return g;
+}
+
+/* Writes the table before each frame: the Resolution Scale row can change. */
+static void car_lod_apply(void)
+{
+    static const float table[3] = { 120.0f, 45.0f, 20.0f };
+    static double k = -1.0;
+    static int ab;
+    static unsigned frame, logged;
+    static float last;
+    float d;
+    int i;
+
+    if (k < 0.0) {
+        const char *e = getenv("NFSU2_CAR_LOD");
+        k = e && *e ? strtod(e, NULL) : CAR_LOD_DEFAULT;
+        if (!(k >= 0.0)) k = CAR_LOD_DEFAULT;
+        if (k > 16.0) k = 16.0;
+        e = getenv("NFSU2_CAR_LOD_AB");
+        ab = e && *e == '1';
+        for (i = 0; i < 3; i++)
+            if (MEMF(CAR_LOD_TABLE + 4u * i) != table[i])
+                k = 0.0;
+        if (MEMF(CAR_LOD_TABLE + 12u) != 0.0f)
+            k = 0.0;
+        if (k == 0.0)
+            fprintf(stderr, "[lod] car LOD tables left as they are (NFSU2_CAR_LOD=0 or other values)\n");
+        last = 1.0f;
+    }
+    if (k == 0.0)
+        return;
+    d = (float)(car_lod_scale() * k);
+    if (d < 1.0f || (ab && (frame++ & 1u)))
+        d = 1.0f;
+    for (i = 0; i < 3; i++)
+        MEMF(CAR_LOD_TABLE + 4u * i) = table[i] / d;
+    if (d != last && logged < CAR_LOD_LOG) {
+        logged++;
+        fprintf(stderr, "[lod] car LOD switches %.2fx farther (scale %.2f, NFSU2_CAR_LOD=%g%s): "
+                "sizes %.1f/%.1f/%.1f px\n",
+                d, car_lod_scale(), k, ab ? ", A/B" : "",
+                MEMF(CAR_LOD_TABLE), MEMF(CAR_LOD_TABLE + 4u), MEMF(CAR_LOD_TABLE + 8u));
+    }
+    last = d;
+}
+
 void sub_001CF380(void)
 {
+    car_lod_apply();
     if (swap_interval_wanted())
         swap_pre(PRESENT_SLOT);
     sub_001CF380_gen();
@@ -580,6 +664,7 @@ void sub_001CF380(void)
 
 void sub_001CF570(void)
 {
+    car_lod_apply();
     if (swap_interval_wanted())
         swap_pre(PRESENT_SLOT);
     sub_001CF570_gen();
