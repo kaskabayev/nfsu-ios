@@ -19,6 +19,8 @@ static inline void xbox_power_update(int thermal, int low_power, int battery_pct
 static inline int xbox_power_thermal(void) { return -1; }
 static inline int xbox_power_low_power(void) { return -1; }
 static inline int xbox_power_hot_cap(void) { return 0; }
+#define xbox_cpu_window 0u
+static inline void xbox_cpu_ab_name(const char *name) { (void)name; }
 #else
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +49,17 @@ int  xbox_power_low_power(void);    /* -1 unknown, 0/1 */
  * RECOMP_THERMAL_TEST="2@40,0@70" (thermal value @ seconds after the first
  * xbox_power_thermal() call). */
 int  xbox_power_hot_cap(void);
+
+/* A/B switch for one feature, flipped at each "[cpu]" line. The counter goes
+ * up by one right after each line. A feature in A/B mode is ON while
+ * (xbox_cpu_window & 1) == 0. If the report does not run, the counter stays 0
+ * and the feature is always ON. */
+extern volatile unsigned xbox_cpu_window;
+
+/* Names the feature in A/B mode. The "[cpu]" line then ends with
+ * "; A/B <name> on" or "off" for the window it covers. One name only: a
+ * second call replaces the first. */
+void xbox_cpu_ab_name(const char *name);
 
 #ifdef __cplusplus
 }

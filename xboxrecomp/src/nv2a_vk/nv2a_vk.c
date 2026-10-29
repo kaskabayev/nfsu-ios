@@ -56,6 +56,7 @@
 #include <glslang/Public/resource_limits_c.h>
 
 #include <pthread.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,6 +113,7 @@ static int              s_bias_shader;          /* LOD bias in the fragment UBO 
 static int              s_bias_alt;             /* RECOMP_VK_SHADER_LOD_BIAS=2: shader mode on odd frames */
 
 static PFN_vkCmdPushDescriptorSetKHR  p_push_desc;
+static PFN_vkCmdPushDescriptorSetWithTemplateKHR p_push_tpl;   /* NULL = not available */
 static PFN_vkCmdSetVertexInputEXT     p_vertex_input;
 static PFN_vkCmdBeginRendering        p_begin_rendering;
 static PFN_vkCmdEndRendering          p_end_rendering;
@@ -2048,6 +2050,19 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2], float *lodb,
 
 static VkDescriptorSetLayout s_dsl;
 static VkPipelineLayout      s_layout;
+
+/* The draw's seven descriptors as one block, for the push template. MoltenVK
+ * copies the block in one go; each of seven separate writes costs it one
+ * heap allocation and one free. RECOMP_VK_PUSH_TEMPLATE: unset or 1 =
+ * template, 0 = seven writes, 2 = template in even xbox_cpu_window windows only (A/B per [cpu]
+ * line; always on when the [cpu] report does not run). */
+typedef struct {
+    VkDescriptorBufferInfo vs, fs;      /* bindings 0, 1 */
+    VkDescriptorImageInfo  img[4];      /* bindings 2..5 */
+    VkDescriptorBufferInfo consts;      /* binding 6 */
+} PushData;
+static VkDescriptorUpdateTemplate s_push_utpl;
+static int s_push_mode = 1;             /* RECOMP_VK_PUSH_TEMPLATE: 0, 1 or 2 */
 static VkPipelineCache       s_pcache;
 
 typedef struct {
@@ -4026,6 +4041,9 @@ static int ready_impl(void)
 #define GET(p, name) do { (p) = (void *)vkGetDeviceProcAddr(s_dev, (name)); \
     if (!(p)) { LOGE("missing %s\n", (name)); return 0; } } while (0)
     GET(p_push_desc, "vkCmdPushDescriptorSetKHR");
+    /* Not through GET: without it the draws fall back to the seven writes. */
+    p_push_tpl = (PFN_vkCmdPushDescriptorSetWithTemplateKHR)
+        vkGetDeviceProcAddr(s_dev, "vkCmdPushDescriptorSetWithTemplateKHR");
     if (s_dyn_vertex_input)
         GET(p_vertex_input, "vkCmdSetVertexInputEXT");
     GET(p_begin_rendering, "vkCmdBeginRendering");
@@ -4089,6 +4107,50 @@ static int ready_impl(void)
         pli.pSetLayouts = &s_dsl;
         if (vkCreatePipelineLayout(s_dev, &pli, NULL, &s_layout) != VK_SUCCESS)
             return 0;
+        {
+            const char *e = getenv("RECOMP_VK_PUSH_TEMPLATE");
+            const char *why = NULL;
+            s_push_mode = e && *e ? (*e == '2' ? 2 : *e != '0') : 1;
+            if (s_push_mode && !p_push_tpl)
+                why = "vkCmdPushDescriptorSetWithTemplateKHR missing";
+            else if (s_push_mode) {
+                VkDescriptorUpdateTemplateEntry te[7];
+                VkDescriptorUpdateTemplateCreateInfo tci = { VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO };
+                memset(te, 0, sizeof te);
+                for (i = 0; i < 7; i++) {
+                    te[i].dstBinding = i;
+                    te[i].descriptorCount = 1;
+                    if (i < 2 || i == 6) {
+                        te[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                        te[i].offset = i == 0 ? offsetof(PushData, vs)
+                                     : i == 1 ? offsetof(PushData, fs) : offsetof(PushData, consts);
+                        te[i].stride = sizeof(VkDescriptorBufferInfo);
+                    } else {
+                        te[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                        te[i].offset = offsetof(PushData, img) + (size_t)(i - 2) * sizeof(VkDescriptorImageInfo);
+                        te[i].stride = sizeof(VkDescriptorImageInfo);
+                    }
+                }
+                tci.descriptorUpdateEntryCount = 7;
+                tci.pDescriptorUpdateEntries = te;
+                tci.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR;
+                tci.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+                tci.pipelineLayout = s_layout;
+                tci.set = 0;
+                if (vkCreateDescriptorUpdateTemplate(s_dev, &tci, NULL, &s_push_utpl) != VK_SUCCESS) {
+                    s_push_utpl = VK_NULL_HANDLE;
+                    why = "vkCreateDescriptorUpdateTemplate failed";
+                }
+            }
+            if (why)
+                fprintf(stderr, "  [VK] push descriptors: 7 writes (%s)\n", why);
+            else if (s_push_mode == 2) {
+                xbox_cpu_ab_name("push template");
+                fprintf(stderr, "  [VK] push descriptors: A/B per [cpu] window (RECOMP_VK_PUSH_TEMPLATE=2)\n");
+            } else
+                fprintf(stderr, "  [VK] push descriptors: %s (RECOMP_VK_PUSH_TEMPLATE=%d)\n",
+                        s_push_mode ? "template" : "7 writes", s_push_mode);
+        }
         {
             char path[256];
             size_t n = 0;
@@ -5198,20 +5260,30 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
         ub[2].offset = cat;
         ub[2].range = range;
     }
-    memset(wr, 0, sizeof wr);
-    for (i = 0; i < 7; i++) {
-        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        wr[i].dstBinding = i;
-        wr[i].descriptorCount = 1;
-        if (i < 2 || i == 6) {
-            wr[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            wr[i].pBufferInfo = &ub[i == 6 ? 2 : i];
-        } else {
-            wr[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            wr[i].pImageInfo = &img[i - 2];
+    if (s_push_utpl && (s_push_mode != 2 || !(xbox_cpu_window & 1))) {
+        PushData pd;
+        pd.vs = ub[0];
+        pd.fs = ub[1];
+        for (i = 0; i < 4; i++)
+            pd.img[i] = img[i];
+        pd.consts = ub[2];
+        p_push_tpl(s_cb, s_push_utpl, s_layout, 0, &pd);
+    } else {
+        memset(wr, 0, sizeof wr);
+        for (i = 0; i < 7; i++) {
+            wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr[i].dstBinding = i;
+            wr[i].descriptorCount = 1;
+            if (i < 2 || i == 6) {
+                wr[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                wr[i].pBufferInfo = &ub[i == 6 ? 2 : i];
+            } else {
+                wr[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                wr[i].pImageInfo = &img[i - 2];
+            }
         }
+        p_push_desc(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 7, wr);
     }
-    p_push_desc(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 7, wr);
 
     VT("  vkCmdDrawIndexed %u\n", n);
     /* The constants were the ring's last allocation, so a repeat's set

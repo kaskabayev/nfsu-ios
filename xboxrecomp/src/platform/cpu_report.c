@@ -40,6 +40,16 @@ static volatile int s_thermal = -1;
 static volatile int s_low_power = -1;
 static volatile int s_battery = -1;
 
+/* ---- A/B window counter ------------------------------------------------ */
+
+volatile unsigned xbox_cpu_window;
+static const char *volatile s_ab_name;
+
+void xbox_cpu_ab_name(const char *name)
+{
+    s_ab_name = name;
+}
+
 /* ---- thermal test source ----------------------------------------------- */
 
 /* RECOMP_THERMAL_TEST="2@40,0@70" = thermal 2 from 40 s, thermal 0 from 70 s.
@@ -595,7 +605,16 @@ static void cr_print(uint64_t window_us)
     }
     if (bat >= 0)
         cr_add(line, sizeof line, "%sbattery %d%%", any ? ", " : "; ", bat);
-    fprintf(stderr, "%s\n", line);
+    {
+        /* The window that just ended was ON when the counter was even. */
+        const char *ab = s_ab_name;
+        unsigned win = xbox_cpu_window;
+
+        if (ab)
+            cr_add(line, sizeof line, "; A/B %s %s", ab, (win & 1) ? "off" : "on");
+        fprintf(stderr, "%s\n", line);
+        xbox_cpu_window = win + 1;
+    }
 }
 
 static void *cr_thread_main(void *arg)
