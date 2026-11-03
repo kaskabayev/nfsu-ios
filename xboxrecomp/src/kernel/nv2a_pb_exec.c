@@ -618,12 +618,14 @@ static int vp_method(uint32_t method, uint32_t param)
     }
     if (method >= NV097_SET_TRANSFORM_CONSTANT && method < NV097_SET_TRANSFORM_CONSTANT + 0x80) {
         slot = (method - NV097_SET_TRANSFORM_CONSTANT) / 4;
-        if (s_vp.const_load < VP_CONSTS)
+        if (s_vp.const_load < VP_CONSTS
+         && memcmp(&s_vp.c[s_vp.const_load][slot % 4], &param, 4)) {
             memcpy(&s_vp.c[s_vp.const_load][slot % 4], &param, 4);
+            s_vp.const_gen++;               /* content version: only a changed word */
+        }
         if (slot % 4 == 3)
             s_vp.const_load++;
         s_vp.gen++;
-        s_vp.const_gen++;
         return 1;
     }
     switch (method) {
@@ -4538,19 +4540,24 @@ uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
     if (!noninc && method >= NV097_SET_TRANSFORM_CONSTANT
         && method + count * 4 <= NV097_SET_TRANSFORM_CONSTANT + 0x80) {
         uint32_t slot = (method - NV097_SET_TRANSFORM_CONSTANT) / 4;
+        int cchg = 0;
         for (i = 0; i < count; i++, slot++) {
             uint32_t w = (method / 4) + i;
             if (s_reg[w] != p[i]) {
                 s_reg[w] = p[i];
                 s_reg_dirty[w >> 4] = 1;
             }
-            if (s_vp.const_load < VP_CONSTS)
+            if (s_vp.const_load < VP_CONSTS
+             && memcmp(&s_vp.c[s_vp.const_load][slot % 4], &p[i], 4)) {
                 memcpy(&s_vp.c[s_vp.const_load][slot % 4], &p[i], 4);
+                cchg = 1;
+            }
             if (slot % 4 == 3)
                 s_vp.const_load++;
         }
         s_vp.gen++;
-        s_vp.const_gen++;
+        if (cchg)
+            s_vp.const_gen++;               /* content version: only a changed word */
         return count;
     }
     return 0;

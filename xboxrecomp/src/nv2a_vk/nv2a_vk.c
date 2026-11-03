@@ -213,6 +213,10 @@ typedef struct {
     int             submitted;
     Garbage        *garbage;
     uint32_t        ngarbage, garbage_cap;
+    int             gt_main, gt_pre;    /* open timestamp pair of cb / pre, or -1 */
+    uint32_t        gt_n, gt_np;        /* pairs used since the last read / in this frame */
+    uint64_t        gt_ns;              /* GPU ns read so far in this frame */
+    int             gt_bad;             /* a read came back not ready */
 } Frame;
 
 static Frame  s_fr[VK_FRAMES];
@@ -221,6 +225,103 @@ static uint32_t s_fi;
 static VkCommandBuffer s_cb;   /* s_f->cb while recording */
 static uint32_t s_cb_gen;      /* bumped at every vkBeginCommandBuffer */
 static int s_dyn_valid;
+
+/* RECOMP_VK_GPU_TIME=1: a timestamp pair brackets every command buffer that
+ * carries frame work. A frame's pairs are read after its fence is waited on;
+ * the sum of (end - begin) is the GPU time. Pairs of slot n start at query
+ * n * GT_PAIRS * 2. */
+#define GT_PAIRS 16
+static VkQueryPool s_gt_pool;
+static double s_gt_period;
+static uint64_t s_gt_mask;
+static struct { uint64_t ns, max; uint32_t frames, pairs, not_ready, dropped; } s_gt;
+
+static void gt_open(VkCommandBuffer cb, int *slot)
+{
+    uint32_t q;
+    *slot = -1;
+    if (!s_gt_pool)
+        return;
+    if (s_f->gt_n >= GT_PAIRS) {
+        s_gt.dropped++;
+        return;
+    }
+    *slot = (int)s_f->gt_n++;
+    q = (uint32_t)(s_f - s_fr) * GT_PAIRS * 2 + (uint32_t)*slot * 2;
+    vkCmdResetQueryPool(cb, s_gt_pool, q, 2);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_gt_pool, q);
+}
+
+static void gt_close(VkCommandBuffer cb, int *slot)
+{
+    if (s_gt_pool && *slot >= 0)
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_gt_pool,
+                            (uint32_t)(s_f - s_fr) * GT_PAIRS * 2 + (uint32_t)*slot * 2 + 1);
+    *slot = -1;
+}
+
+/* Read the pairs recorded so far. Only after the frame's fence was waited on. */
+static void gt_collect(Frame *f)
+{
+    uint64_t t[GT_PAIRS * 2];
+    uint32_t i;
+    if (!s_gt_pool || !f->gt_n)
+        return;
+    if (vkGetQueryPoolResults(s_dev, s_gt_pool, (uint32_t)(f - s_fr) * GT_PAIRS * 2, f->gt_n * 2,
+                              sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        for (i = 0; i < f->gt_n; i++)
+            f->gt_ns += (uint64_t)((double)((t[2 * i + 1] - t[2 * i]) & s_gt_mask) * s_gt_period);
+        f->gt_np += f->gt_n;
+    } else {
+        f->gt_bad = 1;
+        s_gt.not_ready++;
+    }
+    f->gt_n = 0;
+}
+
+/* The frame slot is reused: count the frame and clear its state. */
+static void gt_frame_done(Frame *f)
+{
+    if (!s_gt_pool)
+        return;
+    if (!f->gt_bad && f->gt_np) {
+        s_gt.frames++;
+        s_gt.pairs += f->gt_np;
+        s_gt.ns += f->gt_ns;
+        if (f->gt_ns > s_gt.max)
+            s_gt.max = f->gt_ns;
+    }
+    f->gt_n = f->gt_np = f->gt_bad = 0;
+    f->gt_ns = 0;
+}
+
+/* RECOMP_VK_DEDUPE: a uniform block that equals the previous call's is bound
+ * at the offset that call wrote, not copied again. An offset holds its data
+ * only until the ring resets, so each one carries the frame and command
+ * buffer it was written in. */
+typedef struct { VkDeviceSize at; const Frame *f; uint32_t cb_gen; int ok; } DdPos;
+static int s_dd_mode = -1, s_dd_on, s_dd_check;     /* mode 0, 1, 2 (A/B); on now; compare reuses */
+static DdPos s_dd_vs, s_dd_fs;
+static struct { DdPos pos; uint32_t gen; } s_dd_c;  /* gen: the batch's vp_const_gen */
+static uint32_t s_dd_n_c, s_dd_n_vs, s_dd_n_fs, s_dd_refused, s_dd_bad;
+
+static void dd_reset(void)
+{
+    s_dd_c.pos.ok = s_dd_vs.ok = s_dd_fs.ok = 0;
+}
+
+static int dd_valid(const DdPos *p)
+{
+    return p->ok && p->f == s_f && p->cb_gen == s_cb_gen;
+}
+
+static void dd_set(DdPos *p, VkDeviceSize at)
+{
+    p->at = at;
+    p->f = s_f;
+    p->cb_gen = s_cb_gen;
+    p->ok = 1;
+}
 
 static void garbage_add_pipe(VkPipeline pipe);
 static void garbage_add(VkImage img, VkImageView view, VkDeviceMemory mem)
@@ -263,14 +364,19 @@ static void frame_begin(void)
         vkWaitForFences(s_dev, 1, &s_f->fence, VK_TRUE, UINT64_MAX);
         vkResetFences(s_dev, 1, &s_f->fence);
         s_f->submitted = 0;
+        gt_collect(s_f);
     }
+    gt_frame_done(s_f);
     garbage_free(s_f);
     s_f->ring_off = 0;
+    dd_reset();
     vkResetCommandPool(s_dev, s_f->pool, 0);
     s_f->pre_open = 0;
+    s_f->gt_pre = -1;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(s_f->cb, &bi);
     s_cb = s_f->cb;
+    gt_open(s_cb, &s_f->gt_main);
     s_cb_gen++;
     s_dyn_valid = 0;
 }
@@ -305,6 +411,7 @@ static VkCommandBuffer pre_cb(void)
         VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(s_f->pre, &bi);
+        gt_open(s_f->pre, &s_f->gt_pre);
         mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(s_f->pre, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -325,12 +432,20 @@ static uint32_t submit_cbs(VkCommandBuffer out[2])
         mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(s_f->pre, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        gt_close(s_f->pre, &s_f->gt_pre);
         vkEndCommandBuffer(s_f->pre);
         out[n++] = s_f->pre;
     }
     out[n++] = s_cb;
     return n;
 }
+
+/* RECOMP_VK_BYTE_STATS=1 (printed with RECOMP_DRAW_STATS=1): ring bytes
+ * written per frame, by category. */
+static int s_bs = -1;
+static uint64_t s_bs_tot, s_bs_vtx, s_bs_idx, s_bs_const, s_bs_inst, s_bs_vs, s_bs_fs;
+static uint64_t s_bs_cmp, s_bs_hold;
+static uint32_t s_bs_same[4], s_bs_calls;       /* constants, VS, FS, all three */
 
 /* Space in this frame's ring: returns the offset, *ptr the mapping. */
 static void flush_frame_wait(void);
@@ -350,6 +465,8 @@ static VkDeviceSize ring_alloc(VkDeviceSize size, VkDeviceSize align, void **ptr
             return 0;
         }
     }
+    if (s_bs > 0)
+        s_bs_tot += size;
     s_f->ring_off = at + size;
     *ptr = s_f->ring_ptr + at;
     return at;
@@ -2063,6 +2180,26 @@ typedef struct {
 } PushData;
 static VkDescriptorUpdateTemplate s_push_utpl;
 static int s_push_mode = 1;             /* RECOMP_VK_PUSH_TEMPLATE: 0, 1 or 2 */
+
+/* Reads RECOMP_VK_DEDUPE once. Called from both places that read an A/B
+ * switch (push init, instancing init), so the order of the two does not
+ * matter. Mode 2 owns the [cpu] A/B; the others give theirs up. */
+static void dd_init(void)
+{
+    const char *e;
+    if (s_dd_mode >= 0)
+        return;
+    e = getenv("RECOMP_VK_DEDUPE");
+    s_dd_mode = e && *e ? (*e == '2' ? 2 : *e != '0') : 1;
+    e = getenv("RECOMP_VK_DEDUPE_CHECK");
+    s_dd_check = e && *e == '1';
+    s_dd_on = s_dd_mode == 1 || (s_dd_mode == 2 && !(xbox_cpu_window & 1));
+    if (s_dd_mode == 2)
+        xbox_cpu_ab_name("dedupe");
+    fprintf(stderr, "  [VK] uniform dedupe: %s (RECOMP_VK_DEDUPE=%d)%s\n",
+            s_dd_mode == 2 ? "A/B per [cpu] window" : s_dd_mode ? "on" : "off", s_dd_mode,
+            s_dd_check ? ", check on" : "");
+}
 static VkPipelineCache       s_pcache;
 
 typedef struct {
@@ -4111,6 +4248,11 @@ static int ready_impl(void)
             const char *e = getenv("RECOMP_VK_PUSH_TEMPLATE");
             const char *why = NULL;
             s_push_mode = e && *e ? (*e == '2' ? 2 : *e != '0') : 1;
+            dd_init();
+            if (s_dd_mode == 2 && s_push_mode == 2) {   /* one A/B per [cpu] window */
+                s_push_mode = 1;
+                fprintf(stderr, "  [VK] RECOMP_VK_PUSH_TEMPLATE=2 ignored: RECOMP_VK_DEDUPE=2 owns the [cpu] A/B\n");
+            }
             if (s_push_mode && !p_push_tpl)
                 why = "vkCmdPushDescriptorSetWithTemplateKHR missing";
             else if (s_push_mode) {
@@ -4168,6 +4310,25 @@ static int ready_impl(void)
         }
     }
 
+    {
+        const char *e = getenv("RECOMP_VK_GPU_TIME");
+        if (e && *e == '1') {
+            VkQueryPoolCreateInfo qpi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+            uint32_t bits = qf[s_qfam].timestampValidBits;
+            qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qpi.queryCount = VK_FRAMES * GT_PAIRS * 2;
+            if (!bits || !pp.limits.timestampComputeAndGraphics
+                || vkCreateQueryPool(s_dev, &qpi, NULL, &s_gt_pool) != VK_SUCCESS) {
+                s_gt_pool = VK_NULL_HANDLE;
+                fprintf(stderr, "  [VK] gpu time: off (no timestamp support)\n");
+            } else {
+                s_gt_period = pp.limits.timestampPeriod;
+                s_gt_mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
+                fprintf(stderr, "  [VK] gpu time: on (timestamp period %.3f ns, valid bits %u)\n",
+                        s_gt_period, bits);
+            }
+        }
+    }
     for (i = 0; i < VK_FRAMES; i++) {
         Frame *f = &s_fr[i];
         VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
@@ -4294,6 +4455,7 @@ static void flush_frame_wait(void)
     VkCommandBuffer cbs[2];
     end_rendering();
     s_rt = NULL;
+    gt_close(s_cb, &s_f->gt_main);
     vkEndCommandBuffer(s_cb);
     si.commandBufferCount = submit_cbs(cbs);
     si.pCommandBuffers = cbs;
@@ -4303,12 +4465,15 @@ static void flush_frame_wait(void)
     vkQueueSubmit(s_queue, 1, &si, s_f->fence);
     vkWaitForFences(s_dev, 1, &s_f->fence, VK_TRUE, UINT64_MAX);
     vkResetFences(s_dev, 1, &s_f->fence);
+    gt_collect(s_f);
     garbage_free(s_f);
     s_f->ring_off = 0;
+    dd_reset();
     vkResetCommandPool(s_dev, s_f->pool, 0);
     s_f->pre_open = 0;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(s_cb, &bi);
+    gt_open(s_cb, &s_f->gt_main);
     s_cb_gen++;
     s_dyn_valid = 0;
 }
@@ -4730,6 +4895,8 @@ static int upload_vertices(const Nv2aRawBatch *b)
     dst = (uint8_t *)map;
     if (!dst)
         return 0;
+    if (s_bs > 0)
+        s_bs_vtx += bytes;
     for (i = 0; i < nrun; i++)
         memcpy(dst + run[i].at, run[i].lo, (size_t)(run[i].hi - run[i].lo));
     if (np) {
@@ -4823,6 +4990,28 @@ typedef struct {
     float lodb[4];               /* per-stage LOD bias (vec4) */
 } FsBlock;
 
+/* Dedupe: puts a built block in the ring, or binds the offset of the previous
+ * call's copy when the block equals it. prev is that call's block. 0: no room. */
+static int dd_block(DdPos *pos, void *prev, const void *blk, size_t size, VkDeviceSize *at,
+                    uint32_t *reused, uint64_t *bytes)
+{
+    void *map;
+    if (dd_valid(pos) && !memcmp(prev, blk, size)) {
+        *at = pos->at;
+        (*reused)++;
+        return 1;
+    }
+    *at = ring_alloc(size, s_ubo_align, &map);
+    if (!map)
+        return 0;
+    memcpy(map, blk, size);
+    memcpy(prev, blk, size);
+    dd_set(pos, *at);
+    if (s_bs > 0)
+        *bytes += size;
+    return 1;
+}
+
 /* ── Instancing ───────────────────────────────────────────────────────
  *
  * A quarter of a race frame's draws repeat the previous draw with only the
@@ -4880,6 +5069,7 @@ static struct {
     int          on;                        /* a draw is held */
     uint32_t     n, count, max;             /* index count, instances so far, room */
     VkDeviceSize cat;                       /* first instance's constants */
+    int          deduped;                   /* ... which are an earlier call's: no run behind them */
     uint32_t     cb_gen;
     uint32_t     prim, vertex_count, index_count;
     uint16_t     attr_present, attr_direct;
@@ -4924,6 +5114,8 @@ static int pend_matches(const Nv2aRawBatch *b)
          && (b->direct[a].ptr != s_pend.direct[a].ptr || b->direct[a].type != s_pend.direct[a].type
           || b->direct[a].size != s_pend.direct[a].size || b->direct[a].stride != s_pend.direct[a].stride))
             return 0;
+    if (s_bs > 0)
+        s_bs_cmp += (uint64_t)b->index_count * 4;
     return !memcmp(b->indices, s_pend.idx, (size_t)b->index_count * 4);
 }
 
@@ -4940,7 +5132,7 @@ static int pend_eligible(const Nv2aRawBatch *b)
     return 1;
 }
 
-static void pend_hold(const Nv2aRawBatch *b, uint32_t n, VkDeviceSize cat, uint32_t max)
+static void pend_hold(const Nv2aRawBatch *b, uint32_t n, VkDeviceSize cat, uint32_t max, int deduped)
 {
     uint32_t a;
     s_pend.on = 1;
@@ -4948,6 +5140,7 @@ static void pend_hold(const Nv2aRawBatch *b, uint32_t n, VkDeviceSize cat, uint3
     s_pend.count = 1;
     s_pend.max = max;
     s_pend.cat = cat;
+    s_pend.deduped = deduped;
     s_pend.cb_gen = s_cb_gen;
     s_pend.prim = b->prim;
     s_pend.vertex_count = b->vertex_count;
@@ -4982,6 +5175,8 @@ static void pend_hold(const Nv2aRawBatch *b, uint32_t n, VkDeviceSize cat, uint3
             return;
         }
     }
+    if (s_bs > 0)
+        s_bs_hold += (uint64_t)b->index_count * 4;
     memcpy(s_pend.idx, b->indices, (size_t)b->index_count * 4);
 }
 
@@ -4995,6 +5190,10 @@ static int pend_append(const Nv2aRawBatch *b, int changed)
         return 0;
     if (changed || s_pend.count >= s_pend.max || s_pend.cb_gen != s_cb_gen || !pend_matches(b))
         return 0;
+    if (s_pend.deduped) {                       /* the next set cannot land behind the head's */
+        s_dd_refused++;
+        return 0;
+    }
     at = (s_f->ring_off + s_ubo_align - 1) & ~(s_ubo_align - 1);
     if (at != s_pend.cat + (VkDeviceSize)s_pend.count * VK_CONST_SIZE
      || at + VK_CONST_SIZE > RING_BYTES)
@@ -5003,9 +5202,37 @@ static int pend_append(const Nv2aRawBatch *b, int changed)
     if (!map)
         return 0;
     memcpy(map, b->vp_consts, VK_CONST_SIZE);
+    if (s_dd_on) {                              /* the last block written */
+        dd_set(&s_dd_c.pos, at);
+        s_dd_c.gen = b->vp_const_gen;
+    }
+    if (s_bs > 0) {
+        s_bs_const += VK_CONST_SIZE;
+        s_bs_inst += VK_CONST_SIZE;
+    }
     s_pend.count++;
     s_st_inst++;
     return 1;
+}
+
+/* Probe: does this call's constants / VsBlock / FsBlock equal the previous call's? */
+static void bs_same(const VkDescriptorBufferInfo *ub)
+{
+    static uint8_t pc[VK_CONST_SIZE], pv[sizeof(VsBlock)], pf[sizeof(FsBlock)];
+    static int have;
+    const uint8_t *c = s_f->ring_ptr + ub[2].offset, *v = s_f->ring_ptr + ub[0].offset,
+                  *f = s_f->ring_ptr + ub[1].offset;
+    int sc = have && !memcmp(pc, c, sizeof pc), sv = have && !memcmp(pv, v, sizeof pv),
+        sf = have && !memcmp(pf, f, sizeof pf);
+    s_bs_calls++;
+    s_bs_same[0] += sc;
+    s_bs_same[1] += sv;
+    s_bs_same[2] += sf;
+    s_bs_same[3] += sc && sv && sf;
+    memcpy(pc, c, sizeof pc);
+    memcpy(pv, v, sizeof pv);
+    memcpy(pf, f, sizeof pf);
+    have = 1;
 }
 
 static void vk_draw_raw(const Nv2aRawBatch *b)
@@ -5025,7 +5252,7 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
     VkDescriptorBufferInfo ub[3];
     VkWriteDescriptorSet wr[7];
     uint32_t inst_room = 0;
-    int need;
+    int need, deduped = 0;
     void *map;
     static VkPipeline cur_pipe;
     static uint32_t cur_pipe_gen;
@@ -5040,12 +5267,17 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
                  && VK_CONST_SIZE % s_ubo_align == 0;
         if (s_inst_on && e && *e == '2')
             s_inst_alt = 1;                     /* debug: every other frame */
+        dd_init();
         if (s_inst_on && e && *e == '3') {      /* A/B: on in even [cpu] windows */
-            s_inst_win = 1;
-            xbox_cpu_ab_name("instancing");
-            if (s_push_mode == 2) {             /* both A/Bs use the window parity */
-                s_push_mode = 1;
-                fprintf(stderr, "  [VK] RECOMP_VK_PUSH_TEMPLATE=2 ignored: RECOMP_VK_INSTANCE=3 owns the [cpu] A/B\n");
+            if (s_dd_mode == 2) {               /* instancing then stays on in every window */
+                fprintf(stderr, "  [VK] RECOMP_VK_INSTANCE=3 ignored: RECOMP_VK_DEDUPE=2 owns the [cpu] A/B\n");
+            } else {
+                s_inst_win = 1;
+                xbox_cpu_ab_name("instancing");
+                if (s_push_mode == 2) {         /* both A/Bs use the window parity */
+                    s_push_mode = 1;
+                    fprintf(stderr, "  [VK] RECOMP_VK_PUSH_TEMPLATE=2 ignored: RECOMP_VK_INSTANCE=3 owns the [cpu] A/B\n");
+                }
             }
         }
         if (s_inst_win)
@@ -5054,6 +5286,10 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
         else
             fprintf(stderr, "  [VK] instancing %s (uniform range %u, alignment %u)\n",
                     s_inst_on ? "on" : "off", s_ubo_range, (unsigned)s_ubo_align);
+    }
+    if (s_bs < 0) {
+        const char *e = getenv("RECOMP_VK_BYTE_STATS");
+        s_bs = e && *e == '1';
     }
     s_st_draws++;
     s_st_verts += b->vertex_count;
@@ -5150,7 +5386,10 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
             void *tmp;
             if (need > RING_BYTES) return;
             ring_alloc(RING_BYTES, 16, &tmp);       /* forces the flush */
+            if (s_bs > 0)
+                s_bs_tot -= RING_BYTES;
             s_f->ring_off = 0;
+            dd_reset();
         }
     }
     begin_rendering(s, dp);
@@ -5174,11 +5413,20 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
 
     /* Uniforms. */
     {
-        VsBlock *vb;
-        FsBlock *fb;
-        VkDeviceSize vat = ring_alloc(sizeof(VsBlock), s_ubo_align, &map);
-        vb = (VsBlock *)map;
-        if (!vb) return;
+        VsBlock *vb, vs_tmp;
+        FsBlock *fb, fs_tmp;
+        static VsBlock vs_prev;                 /* dedupe: the previous call's blocks */
+        static FsBlock fs_prev;
+        VkDeviceSize vat = 0;
+        if (s_dd_on) {
+            vb = &vs_tmp;
+        } else {
+            vat = ring_alloc(sizeof(VsBlock), s_ubo_align, &map);
+            vb = (VsBlock *)map;
+            if (!vb) return;
+            if (s_bs > 0)
+                s_bs_vs += sizeof(VsBlock);
+        }
         vb->surf[0] = 2.0f / (float)s->w;
         vb->surf[1] = 2.0f / (float)s->h;
         vb->surf[2] = 1.0f / (float)zmax_of(r);
@@ -5207,14 +5455,23 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
         vb->aa[0] = b->aa_sx > 0 ? b->aa_sx : 1.0f;
         vb->aa[1] = b->aa_sy > 0 ? b->aa_sy : 1.0f;
         vb->xform = b->xform == 1 ? 1 : 0;
+        if (s_dd_on && !dd_block(&s_dd_vs, &vs_prev, vb, sizeof *vb, &vat, &s_dd_n_vs, &s_bs_vs))
+            return;
         ub[0].buffer = s_f->ring;
         ub[0].offset = vat;
         ub[0].range = sizeof(VsBlock);
 
         {
-            VkDeviceSize fat = ring_alloc(sizeof(FsBlock), s_ubo_align, &map);
-            fb = (FsBlock *)map;
-            if (!fb) return;
+            VkDeviceSize fat = 0;
+            if (s_dd_on) {
+                fb = &fs_tmp;
+            } else {
+                fat = ring_alloc(sizeof(FsBlock), s_ubo_align, &map);
+                fb = (FsBlock *)map;
+                if (!fb) return;
+                if (s_bs > 0)
+                    s_bs_fs += sizeof(FsBlock);
+            }
             memset(fb, 0, sizeof *fb);
             for (i = 0; i < 4; i++) {
                 fb->tscale[i][0] = tscale[i][0];
@@ -5234,6 +5491,8 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
             }
             fb->afunc = r[0x300 / 4] ? (int32_t)r[0x33C / 4] : 0x207;
             fb->aref = (float)(r[0x340 / 4] & 0xFF);
+            if (s_dd_on && !dd_block(&s_dd_fs, &fs_prev, fb, sizeof *fb, &fat, &s_dd_n_fs, &s_bs_fs))
+                return;
             ub[1].buffer = s_f->ring;
             ub[1].offset = fat;
             ub[1].range = sizeof(FsBlock);
@@ -5248,21 +5507,40 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
             iat = ring_alloc((VkDeviceSize)n * 2, 4, &map);
             o = (uint16_t *)map;
             if (!o) return;
+            if (s_bs > 0)
+                s_bs_idx += (VkDeviceSize)n * 2;
             for (i = 0; i < n; i++)
                 o[i] = (uint16_t)idx[i];
             vkCmdBindIndexBuffer(s_cb, s_f->ring, iat, VK_INDEX_TYPE_UINT16);
         } else {
             iat = ring_alloc((VkDeviceSize)n * 4, 4, &map);
             if (!map) return;
+            if (s_bs > 0)
+                s_bs_idx += (VkDeviceSize)n * 4;
             memcpy(map, idx, (size_t)n * 4);
             vkCmdBindIndexBuffer(s_cb, s_f->ring, iat, VK_INDEX_TYPE_UINT32);
         }
     }
     {
         /* Constants last: repeats append theirs right behind (pend_append). */
-        VkDeviceSize cat = ring_alloc(VK_CONST_SIZE, s_ubo_align, &map), range;
-        if (!map) return;
-        memcpy(map, b->vp_consts, VK_CONST_SIZE);
+        VkDeviceSize cat, range;
+        if (s_dd_on && dd_valid(&s_dd_c.pos) && s_dd_c.gen == b->vp_const_gen) {
+            cat = s_dd_c.pos.at;                /* the previous call's, still there */
+            deduped = 1;
+            s_dd_n_c++;
+            if (s_dd_check && memcmp(b->vp_consts, s_f->ring_ptr + cat, VK_CONST_SIZE))
+                s_dd_bad++;
+        } else {
+            cat = ring_alloc(VK_CONST_SIZE, s_ubo_align, &map);
+            if (!map) return;
+            if (s_bs > 0)
+                s_bs_const += VK_CONST_SIZE;
+            memcpy(map, b->vp_consts, VK_CONST_SIZE);
+            if (s_dd_on) {
+                dd_set(&s_dd_c.pos, cat);
+                s_dd_c.gen = b->vp_const_gen;
+            }
+        }
         range = (VkDeviceSize)VK_CONST_SIZE * VK_INST_MAX;
         if (range > s_ubo_range) range = s_ubo_range;
         if (cat + range > RING_BYTES) range = RING_BYTES - cat;
@@ -5272,6 +5550,8 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
         ub[2].offset = cat;
         ub[2].range = range;
     }
+    if (s_bs > 0)
+        bs_same(ub);
     if (s_push_utpl && (s_push_mode != 2 || !(xbox_cpu_window & 1))) {
         PushData pd;
         pd.vs = ub[0];
@@ -5299,9 +5579,9 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
 
     VT("  vkCmdDrawIndexed %u\n", n);
     /* The constants were the ring's last allocation, so a repeat's set
-     * lands right behind them (pend_append). */
+     * lands right behind them (pend_append), unless they were deduped. */
     if (pend_eligible(b) && inst_room > 1) {
-        pend_hold(b, n, ub[2].offset, inst_room);
+        pend_hold(b, n, ub[2].offset, inst_room, deduped);
     } else {
         vkCmdDrawIndexed(s_cb, n, 1, 0, 0, 0);
         s_st_calls++;
@@ -5541,6 +5821,9 @@ static void vk_flip(void)
         s_inst_on = s_frame & 1;
     else if (s_inst_win)
         s_inst_on = !(xbox_cpu_window & 1);
+    if (s_dd_mode == 2)
+        s_dd_on = !(xbox_cpu_window & 1);
+    dd_reset();
     {
         static int st = -1;
         static uint32_t st_frame, st_cl_passes, st_cl_folded, st_hoist, st_inline, st_tile_big;
@@ -5557,6 +5840,35 @@ static void vk_flip(void)
                     s_st_inst / (s_frame - st_frame),
                     (unsigned long long)(s_st_verts / (s_frame - st_frame)),
                     (unsigned long long)(s_st_idx / (s_frame - st_frame)));
+            if (s_gt_pool) {
+                fprintf(stderr, "[vk] gpu time per frame: avg %.2f ms, max %.2f ms (%u frames, "
+                        "%.1f command buffers per frame, %u not ready, %u dropped)\n",
+                        s_gt.frames ? s_gt.ns / 1e6 / s_gt.frames : 0.0, s_gt.max / 1e6, s_gt.frames,
+                        s_gt.frames ? (double)s_gt.pairs / s_gt.frames : 0.0,
+                        s_gt.not_ready, s_gt.dropped);
+                memset(&s_gt, 0, sizeof s_gt);
+            }
+            fprintf(stderr, "[vk] dedupe per frame: constants %u reused, VS %u, FS %u; "
+                    "instance appends refused %u; check mismatches %u\n",
+                    s_dd_n_c / (s_frame - st_frame), s_dd_n_vs / (s_frame - st_frame),
+                    s_dd_n_fs / (s_frame - st_frame), s_dd_refused / (s_frame - st_frame),
+                    (s_dd_bad + s_frame - st_frame - 1) / (s_frame - st_frame));   /* rounded up: one stays visible */
+            s_dd_n_c = s_dd_n_vs = s_dd_n_fs = s_dd_refused = s_dd_bad = 0;
+            if (s_bs > 0) {
+                double nf = (double)(s_frame - st_frame) * 1024.0;
+                uint32_t nfr = s_frame - st_frame;
+                fprintf(stderr, "[vk] ring bytes per frame: vertices %.1f KB, indices %.1f KB, "
+                        "constants %.1f KB (of it instances %.1f KB), VS blocks %.1f KB, FS blocks %.1f KB, "
+                        "other %.1f KB; index match compares %.1f KB, index hold copies %.1f KB; "
+                        "same as previous call: constants %u, VS block %u, FS block %u, all three %u (of %u calls)\n",
+                        s_bs_vtx / nf, s_bs_idx / nf, s_bs_const / nf, s_bs_inst / nf, s_bs_vs / nf, s_bs_fs / nf,
+                        (s_bs_tot - s_bs_vtx - s_bs_idx - s_bs_const - s_bs_vs - s_bs_fs) / nf,
+                        s_bs_cmp / nf, s_bs_hold / nf, s_bs_same[0] / nfr, s_bs_same[1] / nfr,
+                        s_bs_same[2] / nfr, s_bs_same[3] / nfr, s_bs_calls / nfr);
+                s_bs_tot = s_bs_vtx = s_bs_idx = s_bs_const = s_bs_inst = s_bs_vs = s_bs_fs = 0;
+                s_bs_cmp = s_bs_hold = s_bs_calls = 0;
+                s_bs_same[0] = s_bs_same[1] = s_bs_same[2] = s_bs_same[3] = 0;
+            }
             fprintf(stderr, "[vk] per frame: %.2f load-clear passes, %.2f clears folded, "
                     "%.2f uploads hoisted, %.2f inline\n",
                     (double)(s_cl_passes - st_cl_passes) / (s_frame - st_frame),
@@ -5787,6 +6099,7 @@ static void vk_flip(void)
     }
 #endif
     VT("flip %u: submit (image %d)\n", s_frame, have_image);
+    gt_close(s_cb, &s_f->gt_main);
     vkEndCommandBuffer(s_cb);
     si.commandBufferCount = submit_cbs(sub_cbs);
     si.pCommandBuffers = sub_cbs;
