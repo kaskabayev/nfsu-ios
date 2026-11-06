@@ -29,6 +29,7 @@ tree keeps its own renderer file and does not have them yet:
 
 ## NFSU1 (iOS and Linux)
 
+- u1-13: test build. `RECOMP_PROF=1` adds a CPU sampler: every 30 s the log shows which functions use the CPU, per thread. No change to the game.
 - u1-12: less data copied per draw. When a draw's constants, vertex block or fragment block equal the previous draw's, the renderer binds the copy it already made (`RECOMP_VK_DEDUPE=0` turns it off, 2 = A/B per `[cpu]` window). Linux race: about 2 MB less per frame (from about 12 MB). The constant version counter now changes only when a value changes. `RECOMP_VK_GPU_TIME=1` logs the GPU time per frame; `RECOMP_VK_BYTE_STATS=1` logs the copied bytes.
 - u1-11: test build. `RECOMP_VK_INSTANCE=3` turns draw merging (instancing) on and off per `[cpu]` window, to measure what draw calls cost in power.
 - u1-10: the Vulkan renderer pushes the seven descriptors of a draw in one call (a descriptor update template). MoltenVK copies them as one block; before, it allocated and freed memory seven times per draw call (about 1300 to 1650 draw calls per frame in a race). `RECOMP_VK_PUSH_TEMPLATE=0` restores the old way, 2 alternates it with the old way per `[cpu]` window (A/B).

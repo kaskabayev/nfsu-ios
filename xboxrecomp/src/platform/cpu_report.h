@@ -14,6 +14,7 @@
 static inline void xbox_thread_name(const char *name) { (void)name; }
 static inline void xbox_thread_namef(const char *fmt, ...) { (void)fmt; }
 static inline void cpu_report_start(void) {}
+static inline void cpu_prof_start(void) {}
 static inline void xbox_power_update(int thermal, int low_power, int battery_pct)
 { (void)thermal; (void)low_power; (void)battery_pct; }
 static inline int xbox_power_thermal(void) { return -1; }
@@ -35,6 +36,11 @@ void xbox_thread_namef(const char *fmt, ...);
 /* Starts the reporter thread when RECOMP_CPU_LOG=<seconds> is above 0.
  * Default: 10 on iOS, 0 (off) elsewhere. Call once. */
 void cpu_report_start(void);
+
+/* Opt-in sampling profiler (cpu_prof.c). Starts when RECOMP_PROF is set and
+ * not "0". cpu_report_start() calls it. Safe to call twice. Apple arm64 only;
+ * elsewhere it prints one line and returns. */
+void cpu_prof_start(void);
 
 /* The iOS overlay reports the device state. -1 = unknown. thermal: 0 nominal,
  * 1 fair, 2 serious, 3 critical. */

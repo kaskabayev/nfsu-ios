@@ -137,6 +137,7 @@ RECOMP_WIDESCREEN=0
 | `RECOMP_GL_TRACE=1` | Shader sources and compile/link errors. |
 | `RECOMP_GL_FINISH=1` | Wait for the GPU after every operation (finds the call that hangs it). |
 | `RECOMP_FPS_LOG=1` | Presented frames per 10 s. |
+| `RECOMP_PROF=1` | iOS: CPU sampler. A thread stops each running thread about 250 times per second, reads its call stack and finds the function names in the app and MoltenVK symbol tables. Every 30 s the log gets a `[prof]` block: CPU per thread and per library, then the top 40 functions by own time (`self`) and the top 80 by time including the functions they call (`incl`), in % of one core. `RECOMP_PROF_HZ` sets the rate (50 to 1000), `RECOMP_PROF_S` the block length in seconds (5 to 600). Off by default. Other platforms print `[prof] not supported`. |
 | `RECOMP_VK_CUBE=0` | Vulkan: no cube maps (car reflections off). The in-game Car Reflections row does the same at run time. |
 | `RECOMP_VK_CUBE_EAGER=0\|2` | Vulkan: copy changed cube-map faces when a draw samples the cube in the middle of a pass (the rule before v34g; the pass ends for the copy). By default the copy happens when the next pass begins on another target. 2 = on for odd frames only (A/B dumps). |
 | `RECOMP_VK_DEPTH_LAZY=0\|2` | Vulkan: every pass attaches the guest's depth buffer (the rule before v34g). By default a pass attaches depth only when a draw tests, writes or stencils it, or when the pass used depth the last time it ran. A pass that needs depth later restarts with it. 2 = on for odd frames only. |

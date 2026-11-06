@@ -654,6 +654,7 @@ void cpu_report_start(void)
 #endif
     pthread_t th;
 
+    cpu_prof_start();
     if (started)
         return;
     if (e && e[0])
