@@ -109,7 +109,7 @@ jobs:
   ipa:
     needs: lift
     if: ${{ !cancelled() && (needs.lift.result == 'success' || (needs.lift.result == 'skipped' && !github.event.repository.private)) }}
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 300
     permissions:
       contents: read
