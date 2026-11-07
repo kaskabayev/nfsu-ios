@@ -29,6 +29,7 @@ tree keeps its own renderer file and does not have them yet:
 
 ## NFSU1 (iOS and Linux)
 
+- u1-15: less renderer work per draw. The vertex layout is rebuilt only when the attribute formats change; the changed-register scan skips 8 clean blocks at a time; the index and constant loops in the push-buffer reader keep their counters in locals. Linux: `vk_draw_raw` 4.8% -> 3.6% of the renderer thread. Device effect not measured yet.
 - u1-14: the x86 registers of the lifted game code are one thread-local block on iOS. Before, each function looked up each register on its own through a system call stub (about 10 at the start of a typical function); now it makes one lookup. A cached texture no longer reads the clock. Device effect not measured yet.
 - u1-13: test build. `RECOMP_PROF=1` adds a CPU sampler: every 30 s the log shows which functions use the CPU, per thread. No change to the game.
 - u1-12: less data copied per draw. When a draw's constants, vertex block or fragment block equal the previous draw's, the renderer binds the copy it already made (`RECOMP_VK_DEDUPE=0` turns it off, 2 = A/B per `[cpu]` window). Linux race: about 2 MB less per frame (from about 12 MB). The constant version counter now changes only when a value changes. `RECOMP_VK_GPU_TIME=1` logs the GPU time per frame; `RECOMP_VK_BYTE_STATS=1` logs the copied bytes.

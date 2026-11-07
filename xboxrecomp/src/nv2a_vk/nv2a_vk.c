@@ -4802,6 +4802,23 @@ static void pipe_vertex_layout(const Nv2aRawBatch *b)
     uint32_t slot[NV2A_RAW_ATTRS];
     const uint32_t *w;
     uint32_t h = 2166136261u;
+    /* The layout depends only on these; most draws repeat the last one's. */
+    static uint32_t last[2 + NV2A_RAW_ATTRS * 3], have;
+    uint32_t key[2 + NV2A_RAW_ATTRS * 3];
+
+    memset(key, 0, sizeof key);
+    key[0] = b->attr_direct;
+    key[1] = b->attr_present;
+    for (a = 0; a < NV2A_RAW_ATTRS; a++)
+        if (b->attr_direct & (1u << a)) {
+            key[2 + a * 3] = b->direct[a].type;
+            key[3 + a * 3] = b->direct[a].size;
+            key[4 + a * 3] = b->direct[a].stride;
+        }
+    if (have && !memcmp(key, last, sizeof key))
+        return;
+    memcpy(last, key, sizeof key);
+    have = 1;
 
     for (a = 0; a < NV2A_RAW_ATTRS; a++) {
         memset(&s_vl_bind[a], 0, sizeof s_vl_bind[a]);
@@ -5041,6 +5058,14 @@ static int regs_changed(const uint32_t *r)
     int changed = 0;
 
     for (blk = 0; blk < 0x2000 / 64; blk++) {
+        uint64_t eight;
+        if (!(blk & 7)) {                       /* skip 8 clean blocks with one load */
+            memcpy(&eight, dirty + blk, 8);
+            if (!eight) {
+                blk += 7;
+                continue;
+            }
+        }
         if (!dirty[blk])
             continue;
         dirty[blk] = 0;

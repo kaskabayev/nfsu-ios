@@ -4530,16 +4530,25 @@ uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
             s_reg[w] = p[count - 1];
             s_reg_dirty[w >> 4] = 1;
         }
-        if (s_gpu.prim)
-            for (i = 0; i < count && s_gpu.idx_count + 2 <= NV_MAX_INDICES; i++) {
-                s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(p[i] & 0xFFFF);
-                s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(p[i] >> 16);
+        if (s_gpu.prim) {
+            /* Count in a local: idx[] stores may alias idx_count, which made
+             * every element reload and store it. */
+            uint32_t n = s_gpu.idx_count;
+            uint32_t room = n + 2 <= NV_MAX_INDICES ? (NV_MAX_INDICES - n) / 2 : 0;
+            uint32_t c = count < room ? count : room;
+            uint32_t *dst = s_gpu.idx + n;
+            for (i = 0; i < c; i++) {
+                dst[2 * i] = p[i] & 0xFFFF;
+                dst[2 * i + 1] = p[i] >> 16;
             }
+            s_gpu.idx_count = n + 2 * c;
+        }
         return count;
     }
     if (!noninc && method >= NV097_SET_TRANSFORM_CONSTANT
         && method + count * 4 <= NV097_SET_TRANSFORM_CONSTANT + 0x80) {
         uint32_t slot = (method - NV097_SET_TRANSFORM_CONSTANT) / 4;
+        uint32_t cl = s_vp.const_load;      /* local: the stores below may alias it */
         int cchg = 0;
         for (i = 0; i < count; i++, slot++) {
             uint32_t w = (method / 4) + i;
@@ -4547,14 +4556,15 @@ uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
                 s_reg[w] = p[i];
                 s_reg_dirty[w >> 4] = 1;
             }
-            if (s_vp.const_load < VP_CONSTS
-             && memcmp(&s_vp.c[s_vp.const_load][slot % 4], &p[i], 4)) {
-                memcpy(&s_vp.c[s_vp.const_load][slot % 4], &p[i], 4);
+            if (cl < VP_CONSTS
+             && memcmp(&s_vp.c[cl][slot % 4], &p[i], 4)) {
+                memcpy(&s_vp.c[cl][slot % 4], &p[i], 4);
                 cchg = 1;
             }
             if (slot % 4 == 3)
-                s_vp.const_load++;
+                cl++;
         }
+        s_vp.const_load = cl;
         s_vp.gen++;
         if (cchg)
             s_vp.const_gen++;               /* content version: only a changed word */
