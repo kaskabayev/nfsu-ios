@@ -164,13 +164,105 @@ extern uint32_t g_xbox_code_hi;
 #  define RECOMP_TLS _Thread_local
 #endif
 
+#ifndef RECOMP_MMX_DEFINED
+#define RECOMP_MMX_DEFINED
+typedef union RecompMmx {
+    int8_t   b[8];
+    uint8_t  ub[8];
+    int16_t  w[4];
+    uint16_t uw[4];
+    int32_t  d[2];
+    uint32_t ud[2];
+    uint64_t q;
+} RecompMmx;
+#endif
+
+#ifndef RECOMP_XMM_DEFINED
+#define RECOMP_XMM_DEFINED
+typedef union RecompXmm {
+    float    f[4];
+    double   d[2];
+    uint32_t u[4];
+    int32_t  i[4];
+    uint64_t q[2];
+} RecompXmm;
+#endif
+
+/* Guest CPU state. On Apple every __thread access calls the TLV thunk, so
+ * each lifted function paid one call per register it touched. There the whole
+ * register file is ONE thread-local struct and the old names are macros onto
+ * its fields: clang then computes a single TLV address per function.
+ * -DRECOMP_TLS_STRUCT turns this on elsewhere, to test it. Elsewhere the
+ * registers stay separate variables. The extern declarations of the old names
+ * sit under `#if !RECOMP_TLS_IN_STRUCT`. Defined in this header and in
+ * templates/runtime/recomp_types.h -- keep the two identical.
+ * Members keep the g_ prefix: generated code #defines eax to g_eax, and a
+ * member named eax would expand back into g_cpu.g_eax. */
+#ifndef RECOMP_CPU_STRUCT_DEFINED
+#define RECOMP_CPU_STRUCT_DEFINED
+#if defined(__APPLE__) || defined(RECOMP_TLS_STRUCT)
+#  define RECOMP_TLS_IN_STRUCT 1
+typedef struct RecompCpu {
+    uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp;
+    uint32_t g_fs_base, g_seh_ebp;
+    int      g_df;
+    double   g_fp_stack[8];
+    int      g_fp_top;
+    uint16_t g_fp_control_word;
+    int      g_fp_cmp;
+    uint16_t g_fp_cc;
+    RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3, g_xmm4, g_xmm5, g_xmm6, g_xmm7;
+    RecompMmx g_mm0, g_mm1, g_mm2, g_mm3, g_mm4, g_mm5, g_mm6, g_mm7;
+} RecompCpu;
+extern RECOMP_TLS RecompCpu g_cpu;
+#  define g_eax (g_cpu.g_eax)
+#  define g_ecx (g_cpu.g_ecx)
+#  define g_edx (g_cpu.g_edx)
+#  define g_esp (g_cpu.g_esp)
+#  define g_ebx (g_cpu.g_ebx)
+#  define g_esi (g_cpu.g_esi)
+#  define g_edi (g_cpu.g_edi)
+#  define g_ebp (g_cpu.g_ebp)
+#  define g_fs_base (g_cpu.g_fs_base)
+#  define g_seh_ebp (g_cpu.g_seh_ebp)
+#  define g_df (g_cpu.g_df)
+#  define g_fp_stack (g_cpu.g_fp_stack)
+#  define g_fp_top (g_cpu.g_fp_top)
+#  define g_fp_control_word (g_cpu.g_fp_control_word)
+#  define g_fp_cmp (g_cpu.g_fp_cmp)
+#  define g_fp_cc (g_cpu.g_fp_cc)
+#  define g_xmm0 (g_cpu.g_xmm0)
+#  define g_xmm1 (g_cpu.g_xmm1)
+#  define g_xmm2 (g_cpu.g_xmm2)
+#  define g_xmm3 (g_cpu.g_xmm3)
+#  define g_xmm4 (g_cpu.g_xmm4)
+#  define g_xmm5 (g_cpu.g_xmm5)
+#  define g_xmm6 (g_cpu.g_xmm6)
+#  define g_xmm7 (g_cpu.g_xmm7)
+#  define g_mm0 (g_cpu.g_mm0)
+#  define g_mm1 (g_cpu.g_mm1)
+#  define g_mm2 (g_cpu.g_mm2)
+#  define g_mm3 (g_cpu.g_mm3)
+#  define g_mm4 (g_cpu.g_mm4)
+#  define g_mm5 (g_cpu.g_mm5)
+#  define g_mm6 (g_cpu.g_mm6)
+#  define g_mm7 (g_cpu.g_mm7)
+#else
+#  define RECOMP_TLS_IN_STRUCT 0
+#endif
+#endif
+
+#if !RECOMP_TLS_IN_STRUCT
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
+#endif
 
 /* x87 stack. Per-thread for the same reason the integer registers are:
  * arguments are passed in st(0)/st(1) across call boundaries. */
+#if !RECOMP_TLS_IN_STRUCT
 extern RECOMP_TLS double g_fp_stack[8];
 extern RECOMP_TLS int g_fp_top;
+#endif
 
 /* A function whose x87 top index lives in a local (the translator's
  * _localize_x87_stack) takes this thread's stack once, and loads and stores
@@ -195,10 +287,14 @@ static inline void recomp_fp_top_st(int top) { g_fp_top = top; }
  * Per-thread, because a TIB is. fs:[0] is the SEH chain head and fs:[4]
  * reaches the CRT's per-thread data, so a single shared base makes every
  * guest thread the same thread as far as the CRT is concerned. */
+#if !RECOMP_TLS_IN_STRUCT
 extern RECOMP_TLS uint32_t g_fs_base;
+#endif
 #define XBOX_FS_BASE g_fs_base
 
+#if !RECOMP_TLS_IN_STRUCT
 extern RECOMP_TLS uint32_t g_seh_ebp;
+#endif
 
 /* ---- non-local jumps (setjmp / longjmp) --------------------------------
  *
@@ -315,7 +411,9 @@ static inline void recomp_spin_hint(void)
 #include <setjmp.h>
 jmp_buf *recomp_setjmp_slot(uint32_t buf_va);
 int recomp_guest_longjmp(uint32_t buf_va, uint32_t value);
+#if !RECOMP_TLS_IN_STRUCT
 extern RECOMP_TLS uint32_t g_ebp;
+#endif
 
 /* EFLAGS.DF, and the signed step the string instructions take because of it.
  *
@@ -329,16 +427,20 @@ extern RECOMP_TLS uint32_t g_ebp;
  * be found by name, and the dashboard rebooted rather than showing a UI.
  * memmove's overlapping case is the same instruction and the same bug.
  */
+#if !RECOMP_TLS_IN_STRUCT
 extern RECOMP_TLS int g_df;
+#endif
 #define RECOMP_DF_STEP(n) (g_df ? -(int32_t)(n) : (int32_t)(n))
 
 /* x87 control and status. Thread-local for the same reason the x87 stack
    above is: one guest routine can lift to several C functions, so a compare
    and the FNSTSW that reads it can land in different bodies, and the control
    word has to survive a call. (g_fp_stack/g_fp_top are declared above.) */
+#if !RECOMP_TLS_IN_STRUCT
 extern RECOMP_TLS uint16_t g_fp_control_word;
 extern RECOMP_TLS int g_fp_cmp;
 extern RECOMP_TLS uint16_t g_fp_cc;
+#endif
 #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
 /* Values in the existing double-backed stack are all representable as normal
  * x87 extended values, including binary64 subnormals. Empty stack tags and
@@ -576,8 +678,10 @@ typedef union RecompXmm {
 } RecompXmm;
 #endif
 
+#if !RECOMP_TLS_IN_STRUCT
 extern RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
 extern RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
+#endif
 
 /* -- construction -- */
 
@@ -1210,8 +1314,10 @@ typedef union RecompMmx {
 } RecompMmx;
 #endif
 
+#if !RECOMP_TLS_IN_STRUCT
 extern RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
 extern RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
+#endif
 
 /* Loads and stores for a leaf function that keeps registers in C locals
  * (translator.py, _localize_leaf_registers). The locals shadow the globals

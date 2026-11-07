@@ -296,9 +296,21 @@ def _localize_leaf_registers(lines, instructions, start, end):
     loads = [f"    {t} g_{r} = recomp_leaf_ld_{r}(); /* leaf: register in a local */"
              for r, t in used]
     store = " ".join(f"recomp_leaf_st_{r}(g_{r});" for r, _ in used)
-    out = lines[:at + 1] + loads
+    out = lines[:at + 1] + _shadow_macros(f"g_{r}" for r, _ in used) + loads
     for l in lines[at + 1:]:
         out.append(re.sub(r"\breturn;", f"{{ {store} return; }}", l))
+    return out
+
+
+def _shadow_macros(names):
+    """Preprocessor lines that hide `names` while a function declares locals
+    of the same name. With RECOMP_TLS_IN_STRUCT the g_* registers are macros
+    onto g_cpu, and a declaration of one would not compile. A no-op where
+    they are plain variables. The matching pop_macro lines go after the
+    function's closing brace (see the end of the function emitter)."""
+    out = []
+    for n in names:
+        out += [f'#pragma push_macro("{n}")', f"#undef {n}"]
     return out
 
 
@@ -381,7 +393,7 @@ def _localize_x87_stack(lines):
         return lines
     spill = "recomp_fp_top_st(g_fp_top);"
     reload = "g_fp_top = recomp_fp_top_ld();"
-    out = lines[:at + 1]
+    out = lines[:at + 1] + _shadow_macros(("g_fp_stack", "g_fp_top"))
     out.append("    double *const g_fp_stack = recomp_fp_base(); "
                "int g_fp_top = recomp_fp_top_ld(); /* x87 top in a local */")
     for l in body:
@@ -443,7 +455,7 @@ def _localize_registers(lines):
 
     spill = " ".join(f"recomp_leaf_st_{r}(g_{r});" for r in used)
     reload = " ".join(f"g_{r} = recomp_leaf_ld_{r}();" for r in used)
-    out = lines[:at + 1]
+    out = lines[:at + 1] + _shadow_macros(f"g_{r}" for r in used)
     out.append("    " + " ".join(f"uint32_t g_{r} = recomp_leaf_ld_{r}();" for r in used)
                + " /* registers in locals */")
     for l in body:
@@ -2828,6 +2840,9 @@ class FunctionTranslator:
             lines.extend(FP_STACK_UNDEFS)
 
         lines.append(f"}}")
+        # Restore the macros the localizers hid, after every line that sees the locals.
+        lines.extend([l.replace("push_macro", "pop_macro") for l in reversed(lines)
+                      if l.startswith("#pragma push_macro(")])
         lines.append(f"")
 
         return "\n".join(lines)

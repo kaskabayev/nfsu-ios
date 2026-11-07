@@ -1684,6 +1684,7 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, 
     VkFormat fmt = VK_FORMAT_B8G8R8A8_UNORM;
     uint32_t layers = face ? 6 : 1, f, size;
     int was_used, hoist, ok = 1;
+    uint64_t t0;
 
     for (i = s_tex_head[tex_bucket(va, color, w, h)]; i; i = s_tex_next[i - 1]) {
         VkTex *c = &s_tex[i - 1];
@@ -1702,6 +1703,7 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, 
         t->used = s_frame;
         return t->view;
     }
+    t0 = hz_now();                          /* upload time for the hitch log; not read on the hit above */
     /* The whole chain's guest range is hashed, not just level 0. */
     hash = bytes_hash(va, face ? face * 6
                                : levels > 1 ? chain_bytes(color, w, h, levels)
@@ -1794,6 +1796,7 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, 
             mip_describe(t, va, face);
     }
     tex_account(t, size * layers);
+    s_hz_tex_ns += hz_now() - t0;
     return t->view;
 }
 
@@ -2079,12 +2082,8 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2], float *lodb,
             if (any) {
                 out->imageView = cube_from_surfaces(va, w, h, face, faces);
             } else {
-                uint32_t texs = s_hz_texs;
-                uint64_t t0 = hz_now();
                 levels = mip_levels(color, w, h, 0, raw_levels);
                 out->imageView = tex_get(va, color, w, h, 0, face, levels);
-                if (s_hz_texs != texs)
-                    s_hz_tex_ns += hz_now() - t0;
             }
         }
     } else if (rt) {
@@ -2092,12 +2091,8 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2], float *lodb,
         *sampled = rt;
         rt_scale(w, h, rt->w, rt->h, rt->aa_sx, rt->aa_sy, scale);
     } else {
-        uint32_t texs = s_hz_texs;
-        uint64_t t0 = hz_now();
         levels = mip_levels(color, w, h, pitch, raw_levels);
         out->imageView = tex_get(va, color, w, h, pitch, 0, levels);
-        if (s_hz_texs != texs)
-            s_hz_tex_ns += hz_now() - t0;
     }
     addr = regs[base + 2];
     filter = regs[base + 5];
