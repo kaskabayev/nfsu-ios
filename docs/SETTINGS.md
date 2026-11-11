@@ -111,8 +111,6 @@ RECOMP_WIDESCREEN=0
 | `RECOMP_NATIVE_CHECK=1` | Run both and report any difference: `[native] sub_XXXXXXXX: N calls, M mismatches`, and the first 20 mismatches. |
 | `NFSU1_NATIVE_MAT=0` | NFSU1: run the lifted 4x4 matrix multiply (sub_00169F4A) instead of the native one. |
 | `NFSU1_NATIVE_FTOL=0` | NFSU1: run the lifted _ftol2 (sub_001B2344) instead of the native one. |
-| `NFSU1_NATIVE_CULL=0\|3` | NFSU1: run the lifted bounding-box frustum test (sub_00018C30) instead of the native one. 3 = both box natives (this one and sub_00018B40) on in even `[cpu]` windows, lifted in odd ones; the `[cpu]` line then ends with `A/B native cull on\|off`. Use it without other A/B settings. |
-| `NFSU1_NATIVE_XFORM=0` | NFSU1: run the lifted bounding-box transform (sub_00018B40) instead of the native one; the frustum test then calls the lifted one for transformed boxes. |
 | `RECOMP_QUIET` | 1 = no periodic kernel/GPU summaries (Switch default), 0 = show them. |
 | `RECOMP_NO_LOG=1` | No `xbox_kernel.log`. |
 | `XBOX_LOG_LEVEL` | Kernel log level (0 errors … trace). |

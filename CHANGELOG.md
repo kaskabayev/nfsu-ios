@@ -29,7 +29,6 @@ tree keeps its own renderer file and does not have them yet:
 
 ## NFSU1 (iOS and Linux)
 
-- u1-16: native box culling in the game code. The test of an object's bounding box against the 6 view planes (`sub_00018C30`) and the box transform before it (`sub_00018B40`) run as plain C instead of lifted x87 code. Same results bit for bit (`RECOMP_NATIVE_CHECK=1`: 0 mismatches over 7.3 million calls in a Linux race). Linux: the two took about 11% of the game thread, now about 3%. `NFSU1_NATIVE_CULL=0` and `NFSU1_NATIVE_XFORM=0` switch them back to the lifted code. Device effect not measured yet.
 - u1-15: less renderer work per draw. The vertex layout is rebuilt only when the attribute formats change; the changed-register scan skips 8 clean blocks at a time; the index and constant loops in the push-buffer reader keep their counters in locals. Linux: `vk_draw_raw` 4.8% -> 3.6% of the renderer thread. Device effect not measured yet.
 - u1-14: the x86 registers of the lifted game code are one thread-local block on iOS. Before, each function looked up each register on its own through a system call stub (about 10 at the start of a typical function); now it makes one lookup. A cached texture no longer reads the clock. Device effect not measured yet.
 - u1-13: test build. `RECOMP_PROF=1` adds a CPU sampler: every 30 s the log shows which functions use the CPU, per thread. No change to the game.
