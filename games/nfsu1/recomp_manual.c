@@ -1236,7 +1236,7 @@ void sub_00018B40(void)
  * restored). esi is restored, the x87 top is unchanged. */
 extern void sub_00018C30_gen(void);
 
-typedef struct { uint32_t res, r_ecx, r_edx; int cmp; uint16_t cc; } CullOut;  /* not ecx/edx: those are register macros */
+typedef struct { uint32_t res, ecx, edx; int cmp; uint16_t cc; } CullOut;
 
 __attribute__((optimize("fp-contract=off")))
 static void cull_box(uint32_t self, uint32_t pa, uint32_t pb, uint32_t P, CullOut *o)
@@ -1282,8 +1282,8 @@ static void cull_box(uint32_t self, uint32_t pa, uint32_t pb, uint32_t P, CullOu
             break;
         }
     }
-    o->r_ecx = pl;
-    o->r_edx = n;
+    o->ecx = pl;
+    o->edx = n;
     o->cmp = cmp;
     o->cc = RECOMP_FCMP_CC(cmp);
 }
@@ -1324,7 +1324,7 @@ void sub_00018C30(void)
         int top = g_fp_top;
         sub_00018C30_gen();
         native_report("sub_00018C30", &s_cull_calls, &bad,
-                      eax == o.res && ecx == o.r_ecx && edx == o.r_edx
+                      eax == o.res && ecx == o.ecx && edx == o.edx
                       && esi == sv_esi && ebx == sv_ebx && edi == sv_edi
                       && esp == e0 + 16u && g_ebp == frame && g_seh_ebp == frame
                       && g_fp_top == top && g_fp_cmp == o.cmp && g_fp_cc == o.cc,
@@ -1334,8 +1334,8 @@ void sub_00018C30(void)
         return;
     }
     eax = o.res;
-    ecx = o.r_ecx;
-    edx = o.r_edx;
+    ecx = o.ecx;
+    edx = o.edx;
     g_fp_cmp = o.cmp;
     g_fp_cc = o.cc;
     g_ebp = g_seh_ebp = e0 - 4u;
