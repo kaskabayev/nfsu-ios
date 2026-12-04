@@ -24,3 +24,8 @@ Each check is a step `XDeleteSaveGame` or `XCreateSaveGame` takes.
   opens the child by its relative name, with `\` or `/` as separator. A
   relative directory create lands inside the root.
 - Setting the delete disposition on an empty directory handle removes it.
+- Setting it on a directory that still has files in it reports
+  STATUS_DIRECTORY_NOT_EMPTY, in the return value and in the IO_STATUS_BLOCK,
+  and leaves the directory and its files. The bridge forwards both to the
+  guest. A failure for any other reason, such as the directory being gone
+  already, stays STATUS_SUCCESS.

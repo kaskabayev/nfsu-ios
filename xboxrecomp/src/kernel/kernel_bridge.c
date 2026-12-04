@@ -3865,7 +3865,7 @@ static void bridge_KeInitializeTimerEx(void)
  *
  * A due time is in 100 ns units, negative for relative and positive for an
  * absolute FILETIME since 1601; both forms are converted to a millisecond
- * delay (non-zero sub-millisecond delays round up to 1 ms).
+ * delay, rounded up to a whole millisecond (a due time never fires early).
  *
  * ponytail: one thread and a fixed table, waking on the earliest due timer
  * or vblank (RECOMP_TIMER_FAST_WAKE=0 restores the legacy vblank-only wake).
@@ -4033,18 +4033,14 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
     }
 
     if (due_100ns < 0) {
-        delay_ms = (-due_100ns) / 10000;
-        if (delay_ms == 0)
-            delay_ms = 1;   /* round non-zero sub-ms delays up to 1 ms */
+        delay_ms = (-due_100ns + 9999) / 10000;   /* round up to whole ms */
     } else if (due_100ns == 0) {
         delay_ms = 0;
     } else {
         LARGE_INTEGER sys_now;
         xbox_KeQuerySystemTime(&sys_now);
         if (due_100ns > sys_now.QuadPart) {
-            delay_ms = (due_100ns - sys_now.QuadPart) / 10000;
-            if (delay_ms == 0)
-                delay_ms = 1;
+            delay_ms = (due_100ns - sys_now.QuadPart + 9999) / 10000;
         } else {
             delay_ms = 0;
         }

@@ -1428,8 +1428,16 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
              * until close, matching NT "delete on close" semantics. */
             if (info->DeleteFile) {
                 const char* p = w32_handle_path(FileHandle);
-                if (p && unlink(p) != 0)
-                    rmdir(p);
+                if (p && unlink(p) != 0 && rmdir(p) != 0) {
+                    /* A save directory that still holds files must not look
+                     * deleted. Any other failure (ENOENT: already gone) stays
+                     * success. */
+                    int e = errno;
+                    if (e == ENOTEMPTY || e == EEXIST) {
+                        IoStatusBlock->Status = STATUS_DIRECTORY_NOT_EMPTY;
+                        return STATUS_DIRECTORY_NOT_EMPTY;
+                    }
+                }
             }
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;

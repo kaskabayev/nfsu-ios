@@ -79,13 +79,16 @@ static NTSTATUS open_path(HANDLE root, const char *name, ULONG disposition,
     return st;
 }
 
-static NTSTATUS set_delete(HANDLE h)
+static NTSTATUS set_delete(HANDLE h, NTSTATUS *ios_status)
 {
     XBOX_FILE_DISPOSITION_INFORMATION d = { TRUE };
     XBOX_IO_STATUS_BLOCK ios;
+    NTSTATUS st;
     memset(&ios, 0, sizeof ios);
-    return xbox_NtSetInformationFile(h, &ios, &d, sizeof d,
-                                     XboxFileDispositionInformation);
+    st = xbox_NtSetInformationFile(h, &ios, &d, sizeof d,
+                                   XboxFileDispositionInformation);
+    if (ios_status) *ios_status = ios.Status;
+    return st;
 }
 
 int main(void)
@@ -166,10 +169,32 @@ int main(void)
     snprintf(detail, sizeof detail, "status 0x%08X", st);
     check(NT_SUCCESS(st), "relative open of an empty directory", detail);
     if (NT_SUCCESS(st)) {
-        st = set_delete(h);
+        st = set_delete(h, NULL);
         snprintf(detail, sizeof detail, "status 0x%08X", st);
         check(st == STATUS_SUCCESS && !exists("Slot/Gone"),
               "delete disposition removes an empty directory", detail);
+        xbox_NtClose(h);
+    }
+
+    /* A directory that still holds a file is not deleted, and says so. */
+    snprintf(cmd, sizeof cmd, "%s/Slot/Full", save_root);
+    mkdir(cmd, 0755);
+    snprintf(cmd, sizeof cmd, "%s/Slot/Full/kept.dat", save_root);
+    f = fopen(cmd, "wb");
+    if (f) { fputs("x", f); fclose(f); }
+    st = open_path(root, "Full", XBOX_FILE_OPEN, XBOX_FILE_DIRECTORY_FILE,
+                   &h, NULL);
+    check(NT_SUCCESS(st), "relative open of a non-empty directory", NULL);
+    if (NT_SUCCESS(st)) {
+        NTSTATUS ios_status = 0;
+        st = set_delete(h, &ios_status);
+        snprintf(detail, sizeof detail, "status 0x%08X, iosb 0x%08X, expected 0xC0000101",
+                 st, ios_status);
+        check(st == STATUS_DIRECTORY_NOT_EMPTY &&
+              ios_status == STATUS_DIRECTORY_NOT_EMPTY,
+              "delete disposition on a non-empty directory reports it", detail);
+        check(is_dir("Slot/Full") && exists("Slot/Full/kept.dat"),
+              "the non-empty directory and its file are left alone", NULL);
         xbox_NtClose(h);
     }
 
