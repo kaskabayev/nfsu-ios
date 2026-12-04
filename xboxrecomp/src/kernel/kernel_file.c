@@ -1034,6 +1034,25 @@ static NTSTATUS xiso_query_info(HANDLE h, int node, PXBOX_IO_STATUS_BLOCK ios,
     }
 }
 
+/* Translate an Xbox OBJECT_ATTRIBUTES path to a POSIX host path, honouring
+ * ObjectAttributes->RootDirectory for relative paths (used by XDeleteSaveGame
+ * and XGetSaveGameSize when opening children relative to a save directory). */
+static BOOL translate_obj_path_posix(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
+                                     char* host_path, DWORD buf_size)
+{
+    const char* xbox_path = get_xbox_path(ObjectAttributes);
+    if (!xbox_path)
+        return FALSE;
+    if (ObjectAttributes->RootDirectory && xbox_path[0] != '\\' &&
+        !(xbox_path[0] && xbox_path[1] == ':')) {
+        const char* root = w32_handle_path(ObjectAttributes->RootDirectory);
+        if (!root || !*root)
+            return FALSE;
+        return xbox_translate_relative_path(root, xbox_path, host_path, buf_size);
+    }
+    return xbox_translate_path(xbox_path, host_path, buf_size);
+}
+
 NTSTATUS __stdcall xbox_NtCreateFile(
     PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
@@ -1041,13 +1060,14 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     ULONG CreateDisposition, ULONG CreateOptions)
 {
     char host_path[MAX_PATH];
+    ULONG info_action = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
     (void)AllocationSize; (void)FileAttributes; (void)ShareAccess;
 
     if (!FileHandle || !ObjectAttributes)
         return STATUS_INVALID_PARAMETER;
 
     const char* xbox_path = get_xbox_path(ObjectAttributes);
-    if (xiso_active() && xbox_path) {
+    if (xiso_active() && !ObjectAttributes->RootDirectory && xbox_path) {
         char rel[XISO_DISC_PATH_MAX];
         if (xbox_path_disc_rel(xbox_path, rel, sizeof rel)) {
             fprintf(stderr, "  [PATH] %s\n", xbox_path);   /* as xbox_translate_path */
@@ -1055,15 +1075,34 @@ NTSTATUS __stdcall xbox_NtCreateFile(
                                CreateDisposition, CreateOptions);
         }
     }
-    if (!xbox_path || !xbox_translate_path(xbox_path, host_path, MAX_PATH)) {
+    if (!translate_obj_path_posix(ObjectAttributes, host_path, MAX_PATH)) {
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_FILE, "NtCreateFile: path translation failed");
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
 
     int fd;
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
-        if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
-            mkdir(host_path, 0755);   /* EEXIST is fine */
+        if (CreateDisposition == XBOX_FILE_CREATE) {
+            if (mkdir(host_path, 0755) != 0) {
+                int e = errno;
+                NTSTATUS st = errno_to_status(e);
+                XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile mkdir FAILED: %s (errno=%d)", host_path, e);
+                if (IoStatusBlock) {
+                    IoStatusBlock->Status = st;
+                    IoStatusBlock->Information = 0;
+                }
+                return st;
+            }
+            info_action = 2; /* FILE_CREATED */
+        } else if (CreateDisposition == XBOX_FILE_OPEN_IF) {
+            if (mkdir(host_path, 0755) == 0) {
+                info_action = 2; /* FILE_CREATED */
+            } else {
+                /* Fall through to open/stat: an existing dir on a read-only
+                 * or romfs mount may fail mkdir with an errno other than EEXIST. */
+                info_action = 1; /* FILE_OPENED */
+            }
+        }
 #if defined(__SWITCH__)
         /* Horizon's filesystem layer cannot open() a directory. A
          * directory handle only needs its path (enumeration uses opendir on
@@ -1087,18 +1126,19 @@ NTSTATUS __stdcall xbox_NtCreateFile(
 
     if (fd < 0 && fd != XBOX_DIR_FD) {
         int e = errno;
+        NTSTATUS st = errno_to_status(e);
         XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile FAILED: %s (errno=%d)", host_path, e);
         if (IoStatusBlock) {
-            IoStatusBlock->Status = STATUS_OBJECT_NAME_NOT_FOUND;
+            IoStatusBlock->Status = st;
             IoStatusBlock->Information = 0;
         }
-        return errno_to_status(e);
+        return st;
     }
 
     *FileHandle = w32_open_handle(fd, host_path);
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
-        IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
+        IoStatusBlock->Information = info_action;
     }
     XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile: %s -> handle=%p", host_path, *FileHandle);
     return STATUS_SUCCESS;
@@ -1226,13 +1266,13 @@ NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
 {
     char host_path[MAX_PATH];
     const char* xbox_path = get_xbox_path(ObjectAttributes);
-    if (xiso_active() && xbox_path) {
+    if (xiso_active() && ObjectAttributes && !ObjectAttributes->RootDirectory && xbox_path) {
         char rel[XISO_DISC_PATH_MAX];
         if (xbox_path_disc_rel(xbox_path, rel, sizeof rel))
             return xiso_find(rel, NULL) >= 0 ? XISO_READ_ONLY
                                              : STATUS_OBJECT_NAME_NOT_FOUND;
     }
-    if (!xbox_path || !xbox_translate_path(xbox_path, host_path, MAX_PATH))
+    if (!translate_obj_path_posix(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
     XBOX_TRACE(XBOX_LOG_FILE, "NtDeleteFile: %s", host_path);
     if (unlink(host_path) == 0) return STATUS_SUCCESS;
@@ -1344,12 +1384,14 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
     }
 
     int fd = w32_handle_fd(FileHandle);
-    if (fd < 0)
+    if (fd < 0 && fd != XBOX_DIR_FD)
         return STATUS_INVALID_HANDLE;
 
     switch (FileInformationClass) {
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
+            if (fd < 0)
+                return STATUS_INVALID_HANDLE;
             if (lseek(fd, (off_t)info->CurrentByteOffset.QuadPart, SEEK_SET) < 0)
                 return STATUS_UNSUCCESSFUL;
             IoStatusBlock->Status = STATUS_SUCCESS;
@@ -1357,18 +1399,37 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
         }
         case XboxFileEndOfFileInformation: {
             PXBOX_FILE_END_OF_FILE_INFORMATION info = (PXBOX_FILE_END_OF_FILE_INFORMATION)FileInformation;
+            if (fd < 0)
+                return STATUS_INVALID_HANDLE;
             if (ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
                 return STATUS_UNSUCCESSFUL;
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
+        case XboxFileAllocationInformation: {
+            /* Reserve space for a file (or shrink EOF if AllocationSize < EOF,
+             * matching NT FileAllocationInformation semantics). */
+            PXBOX_FILE_END_OF_FILE_INFORMATION info =
+                (PXBOX_FILE_END_OF_FILE_INFORMATION)FileInformation;
+            struct stat st;
+            if (fd < 0)
+                return STATUS_INVALID_HANDLE;
+            if (fstat(fd, &st) == 0 && info->EndOfFile.QuadPart < st.st_size) {
+                if (ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
+                    return STATUS_UNSUCCESSFUL;
+            }
+            IoStatusBlock->Status = STATUS_SUCCESS;
+            return STATUS_SUCCESS;
+        }
         case XboxFileDispositionInformation: {
             PXBOX_FILE_DISPOSITION_INFORMATION info = (PXBOX_FILE_DISPOSITION_INFORMATION)FileInformation;
-            /* POSIX: unlinking an open file removes it on last close -- this
-             * matches NT "delete on close" semantics exactly. */
+            /* POSIX: unlinking an open file (or rmdir on an open empty
+             * directory) removes the name while keeping the open fd valid
+             * until close, matching NT "delete on close" semantics. */
             if (info->DeleteFile) {
                 const char* p = w32_handle_path(FileHandle);
-                if (p) unlink(p);
+                if (p && unlink(p) != 0)
+                    rmdir(p);
             }
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
@@ -1472,7 +1533,7 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
     if (!FileInformation)
         return STATUS_INVALID_PARAMETER;
     const char* xbox_path = get_xbox_path(ObjectAttributes);
-    if (xiso_active() && xbox_path) {
+    if (xiso_active() && ObjectAttributes && !ObjectAttributes->RootDirectory && xbox_path) {
         char rel[XISO_DISC_PATH_MAX];
         if (xbox_path_disc_rel(xbox_path, rel, sizeof rel)) {
             int parent_ok = 0;
@@ -1492,7 +1553,7 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
             return STATUS_SUCCESS;
         }
     }
-    if (!xbox_path || !xbox_translate_path(xbox_path, host_path, MAX_PATH))
+    if (!translate_obj_path_posix(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
     if (stat(host_path, &st) != 0)
         return STATUS_OBJECT_NAME_NOT_FOUND;

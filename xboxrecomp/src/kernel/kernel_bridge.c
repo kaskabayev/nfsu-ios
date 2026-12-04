@@ -2827,10 +2827,11 @@ static void bridge_PsTerminateSystemThread(void)
     if (g_is_spawned_thread) {
         /* The normal exit for a worker, and therefore the one that has to
          * return the stack -- ExitThread never comes back to bridge_thread_main
-         * to do it. */
+         * or kernel_thunk_dispatch to release these. */
         guest_thread_forget();
         xbox_FreeThreadStack(g_thread_stack_top);
         g_thread_stack_top = 0;
+        xbox_kernel_busy(-1);
         ExitThread(exit_status);
     }
 }
@@ -3734,6 +3735,8 @@ static void bridge_KeInitializeInterrupt(void)
 #define XBOX_MAX_VECTORS 32
 static uint32_t g_connected_isr[XBOX_MAX_VECTORS];   /* KINTERRUPT guest VA */
 
+extern KIRQL xbox_CurrentIrql(void);
+
 /* BOOLEAN KeConnectInterrupt(PKINTERRUPT Interrupt) */
 static void bridge_KeConnectInterrupt(void)
 {
@@ -3742,7 +3745,13 @@ static void bridge_KeConnectInterrupt(void)
     if (interrupt_va) {
         uint32_t vector = BRIDGE_MEM32(interrupt_va + 8);
         if (vector < XBOX_MAX_VECTORS) {
+            KIRQL old_irql = xbox_CurrentIrql();
+            int raised = old_irql < DISPATCH_LEVEL;
+            if (raised)
+                old_irql = xbox_KfRaiseIrql(DISPATCH_LEVEL);
             g_connected_isr[vector] = interrupt_va;
+            if (raised)
+                xbox_KfLowerIrql(old_irql);
             fprintf(stderr, "  [KERNEL] KeConnectInterrupt: vector %u -> "
                             "routine 0x%08X context 0x%08X\n",
                     vector, BRIDGE_MEM32(interrupt_va + 0),
@@ -3802,6 +3811,8 @@ static void bridge_HalRegisterShutdownNotification(void)
  * sleeps on a real object. KeSetTimer/KeSetTimerEx arm the polling table below
  * whose thread fires DPCs and signals that event; KeCancelTimer clears both. */
 
+int xbox_kernel_cancel_timer(uint32_t timer_va);
+
 /* ── KeInitializeTimerEx (ordinal 113) ────────────────────
  * VOID KeInitializeTimerEx(PKTIMER Timer, TIMER_TYPE Type)
  */
@@ -3815,6 +3826,10 @@ static void bridge_KeInitializeTimerEx(void)
         g_eax = 0;
         return;
     }
+
+    /* Disarm any prior entry before replacing the shadow event so the timer
+     * thread cannot signal a closed handle. */
+    xbox_kernel_cancel_timer(timer_va);
 
     memset(XBOX_TO_NATIVE(timer_va), 0, 40);
 
@@ -3849,16 +3864,14 @@ static void bridge_KeInitializeTimerEx(void)
  * during XInitDevices and enumerates from it.
  *
  * A due time is in 100 ns units, negative for relative and positive for an
- * absolute time since 1601. Only the relative form is honoured here; an
- * absolute due time is treated as immediate, which is wrong in principle and
- * has not come up in practice.
+ * absolute FILETIME since 1601; both forms are converted to a millisecond
+ * delay (non-zero sub-millisecond delays round up to 1 ms).
  *
- * ponytail: one thread, a fixed table, and a 10 ms tick, so a due time is late
- * by up to a tick and a periodic timer drifts. Nothing here is scheduling
- * audio off a timer. A title that needs better wants the host's timer queue,
- * not a smaller sleep.
+ * ponytail: one thread and a fixed table, waking on the earliest due timer
+ * or vblank (RECOMP_TIMER_FAST_WAKE=0 restores the legacy vblank-only wake).
+ * A title that needs microsecond precision wants a host timer queue.
  */
-#define XBOX_MAX_TIMERS 32
+#define XBOX_MAX_TIMERS 128
 typedef struct {
     uint32_t timer_va;      /* the guest KTIMER, 0 for a free slot */
     uint32_t dpc_va;
@@ -3867,7 +3880,41 @@ typedef struct {
 } XboxTimer;
 static XboxTimer g_timers[XBOX_MAX_TIMERS];
 static CRITICAL_SECTION g_timer_lock;
-static int g_timer_started;
+static volatile LONG g_timer_started;   /* 0 = uninit, 1 = starting, 2 = ready */
+
+static int kernel_timer_fast_wake_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("RECOMP_TIMER_FAST_WAKE");
+        enabled = !(e && e[0] == '0');
+    }
+    return enabled;
+}
+
+static DWORD kernel_timer_wait_ms(void)
+{
+    DWORD wait_ms = kernel_vblank_wait_ms();
+    if (!kernel_timer_fast_wake_enabled() || g_timer_started != 2)
+        return wait_ms;
+
+    long long now = (long long)GetTickCount64();
+    int i;
+    EnterCriticalSection(&g_timer_lock);
+    for (i = 0; i < XBOX_MAX_TIMERS; i++) {
+        if (!g_timers[i].timer_va)
+            continue;
+        long long rem = g_timers[i].due_ms - now;
+        if (rem <= 0) {
+            wait_ms = 0;
+            break;
+        }
+        if (rem < (long long)wait_ms)
+            wait_ms = (DWORD)rem;
+    }
+    LeaveCriticalSection(&g_timer_lock);
+    return wait_ms;
+}
 
 static DWORD WINAPI kernel_timer_thread(LPVOID unused)
 {
@@ -3910,8 +3957,8 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         long long now;
         int i;
 
-        /* a device interrupt, the next vblank, or 10 ms */
-        WaitForSingleObject(xbox_irq_line_event(), kernel_vblank_wait_ms());
+        /* a device interrupt, the next due timer, the next vblank, or 10 ms */
+        WaitForSingleObject(xbox_irq_line_event(), kernel_timer_wait_ms());
         /* ISRs and DPCs run at DISPATCH or above: raising takes the dispatch
          * lock (kernel_hal.c), so none of them runs while a game thread is in
          * a raised section. */
@@ -3922,55 +3969,99 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         kernel_drain_dpcs();   /* deferred work, before due timers */
         now = (long long)GetTickCount64();
 
+        EnterCriticalSection(&g_timer_lock);
         for (i = 0; i < XBOX_MAX_TIMERS; i++) {
             uint32_t dpc, fired_va;
 
-            EnterCriticalSection(&g_timer_lock);
-            if (!g_timers[i].timer_va || now < g_timers[i].due_ms) {
-                LeaveCriticalSection(&g_timer_lock);
+            if (!g_timers[i].timer_va || now < g_timers[i].due_ms)
                 continue;
-            }
             fired_va = g_timers[i].timer_va;
             dpc = g_timers[i].dpc_va;
-            if (g_timers[i].period_ms > 0)
+            if (g_timers[i].period_ms > 0) {
                 g_timers[i].due_ms = now + g_timers[i].period_ms;
-            else
+            } else {
                 g_timers[i].timer_va = 0;      /* one-shot, done */
-            LeaveCriticalSection(&g_timer_lock);
-
-            /* Outside the lock: the routine can set or cancel timers. */
-            if (dpc)
-                kernel_run_dpc(dpc, 0, 0);
-
-            /* Wake anyone parked on the timer's shadow event; a timer with no
-             * DPC is just a kernel sleep. */
+                BRIDGE_MEM8(fired_va + 3) = 0; /* Inserted */
+            }
+            /* Signal under g_timer_lock before releasing it and before running
+             * any DPC: a concurrent KeSetTimer on another thread (or inside
+             * the DPC) resets the event under the same lock, so neither can
+             * wipe out the other's state. */
             {
                 HANDLE ev = ke_shadow_lookup(fired_va);
-                if (ev) {
+                BRIDGE_MEM32(fired_va + 4) = 1;   /* SignalState */
+                if (ev)
                     SetEvent(ev);
-                    BRIDGE_MEM32(fired_va + 4) = 1;   /* SignalState */
-                }
+            }
+
+            /* Outside the lock: the routine can set or cancel timers. */
+            if (dpc) {
+                LeaveCriticalSection(&g_timer_lock);
+                kernel_run_dpc(dpc, 0, 0);
+                EnterCriticalSection(&g_timer_lock);
             }
         }
+        LeaveCriticalSection(&g_timer_lock);
         xbox_KfLowerIrql(PASSIVE_LEVEL);
     }
+}
+
+static void timer_ensure_started(void)
+{
+    if (InterlockedCompareExchange(&g_timer_started, 0, 0) == 2)
+        return;
+    if (InterlockedCompareExchange(&g_timer_started, 1, 0) == 0) {
+        InitializeCriticalSection(&g_timer_lock);
+        InterlockedExchange(&g_timer_started, 2);
+        CloseHandle(CreateThread(NULL, 0, kernel_timer_thread, NULL, 0, NULL));
+    }
+    while (InterlockedCompareExchange(&g_timer_started, 0, 0) != 2)
+        Sleep(0);
 }
 
 /* Shared by KeSetTimer and KeSetTimerEx; period is 0 for the former. */
 static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
                              long period_ms, uint32_t dpc_va)
 {
-    long long delay_ms = (due_100ns < 0) ? (-due_100ns) / 10000 : 0;
+    long long delay_ms;
     int i, free_slot = -1;
     uint32_t was_set = 0;
 
-    if (!g_timer_started) {
-        InitializeCriticalSection(&g_timer_lock);
-        g_timer_started = 1;
-        CloseHandle(CreateThread(NULL, 0, kernel_timer_thread, NULL, 0, NULL));
+    if (!timer_va) {
+        g_eax = 0;
+        return;
     }
 
+    if (due_100ns < 0) {
+        delay_ms = (-due_100ns) / 10000;
+        if (delay_ms == 0)
+            delay_ms = 1;   /* round non-zero sub-ms delays up to 1 ms */
+    } else if (due_100ns == 0) {
+        delay_ms = 0;
+    } else {
+        LARGE_INTEGER sys_now;
+        xbox_KeQuerySystemTime(&sys_now);
+        if (due_100ns > sys_now.QuadPart) {
+            delay_ms = (due_100ns - sys_now.QuadPart) / 10000;
+            if (delay_ms == 0)
+                delay_ms = 1;
+        } else {
+            delay_ms = 0;
+        }
+    }
+
+    timer_ensure_started();
+
     EnterCriticalSection(&g_timer_lock);
+    /* Reset the timer's signal state while holding g_timer_lock and BEFORE
+     * arming the slot, so kernel_timer_thread cannot fire a 0/1 ms one-shot
+     * and have this ResetEvent wipe out the wakeup afterward. */
+    {
+        HANDLE ev = ke_shadow_lookup(timer_va);
+        if (ev)
+            ResetEvent(ev);
+        BRIDGE_MEM32(timer_va + 4) = 0;   /* SignalState */
+    }
     for (i = 0; i < XBOX_MAX_TIMERS; i++) {
         if (g_timers[i].timer_va == timer_va) { free_slot = i; was_set = 1; break; }
         if (!g_timers[i].timer_va && free_slot < 0) free_slot = i;
@@ -3980,15 +4071,20 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
         g_timers[free_slot].dpc_va    = dpc_va;
         g_timers[free_slot].due_ms    = (long long)GetTickCount64() + delay_ms;
         g_timers[free_slot].period_ms = period_ms;
+        BRIDGE_MEM8(timer_va + 3)     = 1; /* Inserted */
+    } else {
+        static int warned;
+        if (warned++ < 8) {
+            fprintf(stderr, "  [KERNEL] KeSetTimer: table full (%d timers), "
+                            "dropping 0x%08X\n", XBOX_MAX_TIMERS, timer_va);
+            fflush(stderr);
+        }
     }
     LeaveCriticalSection(&g_timer_lock);
 
-    /* A freshly set timer starts unsignaled, like the real KeSetTimer. */
-    {
-        HANDLE ev = ke_shadow_lookup(timer_va);
-        if (ev)
-            ResetEvent(ev);
-    }
+    if (free_slot >= 0 && delay_ms < 10 && kernel_timer_fast_wake_enabled())
+        SetEvent(xbox_irq_line_event());
+
     g_eax = was_set;
 }
 
@@ -4012,7 +4108,7 @@ int xbox_kernel_cancel_timer(uint32_t timer_va)
 {
     int i, was_set = 0;
 
-    if (!g_timer_started)
+    if (!timer_va || InterlockedCompareExchange(&g_timer_started, 0, 0) != 2)
         return 0;
     EnterCriticalSection(&g_timer_lock);
     for (i = 0; i < XBOX_MAX_TIMERS; i++)
@@ -4020,6 +4116,7 @@ int xbox_kernel_cancel_timer(uint32_t timer_va)
             g_timers[i].timer_va = 0;
             was_set = 1;
         }
+    BRIDGE_MEM8(timer_va + 3) = 0; /* Inserted */
     LeaveCriticalSection(&g_timer_lock);
     return was_set;
 }
@@ -5554,18 +5651,41 @@ static void bridge_IoCreateDevice(void)
  * BOOLEAN KeCancelTimer(PKTIMER Timer) -- returns whether it was set. */
 static void bridge_KeCancelTimer(void)
 {
-/* Both halves: the shadow object this runtime keeps, and the firing
-     * table above, or a cancelled timer keeps calling its DPC. */
-    uint32_t timer_va = STACK_ARG(0);
-    int armed = xbox_kernel_cancel_timer(timer_va);
-    g_eax = (uint32_t)xbox_KeCancelTimer(XBOX_TO_NATIVE(timer_va)) || armed;
+    /* All bridged KTIMERs are managed by g_timers[] + ke_shadow (never
+     * xbox_KeSetTimerEx), and a guest KTIMER is 40 bytes -- casting it to a
+     * 64-bit host XBOX_KTIMER in xbox_KeCancelTimer reads/writes past the
+     * guest object. */
+    g_eax = (uint32_t)xbox_kernel_cancel_timer(STACK_ARG(0));
 }
 
 /* ── KeDisconnectInterrupt (ordinal 100, 1 arg) */
 static void bridge_KeDisconnectInterrupt(void)
 {
-    g_eax = (uint32_t)xbox_KeDisconnectInterrupt(
-        (PXBOX_KINTERRUPT)XBOX_TO_NATIVE(STACK_ARG(0)));
+    uint32_t interrupt_va = STACK_ARG(0);
+    uint32_t was_connected = 0;
+
+    if (interrupt_va) {
+        uint32_t vector = BRIDGE_MEM32(interrupt_va + 8);
+        /* Serialize against kernel_timer_thread's ISR dispatch at DISPATCH_LEVEL
+         * so the timer thread will not invoke a disconnected KINTERRUPT after
+         * this returns. */
+        KIRQL old_irql = xbox_CurrentIrql();
+        int raised = old_irql < DISPATCH_LEVEL;
+        if (raised)
+            old_irql = xbox_KfRaiseIrql(DISPATCH_LEVEL);
+        if (vector < XBOX_MAX_VECTORS && g_connected_isr[vector] == interrupt_va) {
+            g_connected_isr[vector] = 0;
+            was_connected = 1;
+        }
+        if (raised)
+            xbox_KfLowerIrql(old_irql);
+        if (was_connected) {
+            fprintf(stderr, "  [KERNEL] KeDisconnectInterrupt: vector %u "
+                            "(0x%08X)\n", vector, interrupt_va);
+            fflush(stderr);
+        }
+    }
+    g_eax = was_connected;
 }
 
 /* ── KeSetBasePriorityThread (ordinal 143, 2 args) */

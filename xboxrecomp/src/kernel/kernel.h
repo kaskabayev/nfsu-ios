@@ -558,6 +558,10 @@ typedef char  xbox_host_char;
 const wchar_t *xbox_LastHostPath(void);
 
 BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, DWORD buf_size);
+#if !defined(_WIN32)
+BOOL xbox_translate_relative_path(const char* root_host_path, const char* rel_xbox_path,
+                                  char* host_path_buf, DWORD buf_size);
+#endif
 
 /* ============================================================================
  * Pool Allocator (kernel_pool.c)

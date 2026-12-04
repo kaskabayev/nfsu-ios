@@ -463,9 +463,9 @@ static void ac97_arm_write_trap(void)
  * work. This exists to answer, in one run and without that work, whether
  * completing the command is in fact all the title is waiting for.
  *
- * RECOMP_DSP_ACK=0x804A8810[,...] -- up to 8 words, zeroed whenever non-zero.
+ * RECOMP_DSP_ACK=0x804A8810[,...] -- up to 32 words, zeroed whenever non-zero.
  */
-#define XBOX_MAX_DSP_ACK 8
+#define XBOX_MAX_DSP_ACK 32
 static uint32_t g_dsp_ack[XBOX_MAX_DSP_ACK];
 static int g_dsp_ack_count = 0;
 
@@ -545,8 +545,13 @@ int xbox_ApuDspAckWord(uint32_t va)
     for (i = 0; i < g_dsp_ack_count; i++)
         if (g_dsp_ack[i] == va)
             return 0;
-    if (g_dsp_ack_count >= XBOX_MAX_DSP_ACK)
+    if (g_dsp_ack_count >= XBOX_MAX_DSP_ACK) {
+        static int warned;
+        if (warned++ < 4)
+            fprintf(stderr, "  DSP ack: table full (%d), cannot register "
+                            "0x%08X\n", XBOX_MAX_DSP_ACK, va);
         return -1;
+    }
     g_dsp_ack[g_dsp_ack_count++] = va;
     fprintf(stderr, "  DSP ack: command word 0x%08X will be completed"
                     " immediately\n", va);

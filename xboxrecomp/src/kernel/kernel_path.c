@@ -794,4 +794,45 @@ translate:
     }
 }
 
+BOOL xbox_translate_relative_path(const char* root_host_path, const char* rel_xbox_path,
+                                  char* host_path_buf, DWORD buf_size)
+{
+    size_t root_len;
+
+    if (!root_host_path || !*root_host_path || !host_path_buf || buf_size == 0)
+        return FALSE;
+
+    snprintf(host_path_buf, buf_size, "%s", root_host_path);
+    root_len = strlen(host_path_buf);
+    while (root_len > 1 && host_path_buf[root_len - 1] == '/')
+        host_path_buf[--root_len] = '\0';
+
+    if (rel_xbox_path && *rel_xbox_path) {
+        char rel_posix[MAX_PATH];
+        const char* r = rel_xbox_path;
+        size_t n;
+
+        while (*r == '\\' || *r == '/')
+            r++;
+        snprintf(rel_posix, sizeof(rel_posix), "%s", r);
+        for (char* p = rel_posix; *p; p++)
+            if (*p == '\\') *p = '/';
+
+        if (*rel_posix) {
+            if (root_len + 1 + strlen(rel_posix) >= buf_size)
+                return FALSE;
+            snprintf(host_path_buf + root_len, buf_size - root_len, "/%s", rel_posix);
+            n = strlen(host_path_buf);
+            while (n > 1 && host_path_buf[n - 1] == '/')
+                host_path_buf[--n] = '\0';
+            fix_case(host_path_buf, root_len);
+        }
+    }
+
+    fprintf(stderr, "  [PATH] %s (rel)\n", rel_xbox_path ? rel_xbox_path : "");
+    XBOX_TRACE(XBOX_LOG_PATH, "rel(%s, %s) -> %s",
+               root_host_path, rel_xbox_path ? rel_xbox_path : "", host_path_buf);
+    return TRUE;
+}
+
 #endif /* _WIN32 */
