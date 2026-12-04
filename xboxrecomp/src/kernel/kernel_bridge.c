@@ -4175,6 +4175,7 @@ static void bridge_RtlNtStatusToDosError(void)
     case 0xC0000011: g_eax = 38; break;         /* STATUS_END_OF_FILE → ERROR_HANDLE_EOF */
     case 0xC0000023: g_eax = 122; break;        /* STATUS_BUFFER_TOO_SMALL → ERROR_INSUFFICIENT_BUFFER */
     case 0xC0000035: g_eax = 183; break;        /* STATUS_OBJECT_NAME_COLLISION → ERROR_ALREADY_EXISTS */
+    case 0xC0000101: g_eax = 145; break;        /* STATUS_DIRECTORY_NOT_EMPTY → ERROR_DIR_NOT_EMPTY */
     case 0xC00000BB: g_eax = 50; break;         /* STATUS_NOT_SUPPORTED → ERROR_NOT_SUPPORTED */
     /* The CRT heap-grow path retries at a new address only on
      * ERROR_INVALID_ADDRESS; any other answer makes it give up. */
