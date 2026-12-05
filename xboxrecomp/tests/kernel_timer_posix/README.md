@@ -5,7 +5,7 @@ bridge. Same seam as `tests/kernel_bridge`: guest stack in memory, dispatch via
 `recomp_lookup_kernel`. No game files are needed.
 
 ```
-cmake -S tests/kernel_timer -B build/kernel-timer
+cmake -S tests/kernel_timer_posix -B build/kernel-timer
 cmake --build build/kernel-timer
 ctest --test-dir build/kernel-timer --output-on-failure
 ```
