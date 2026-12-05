@@ -174,13 +174,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* One call from a single thread first: the shadow-object table is set up
-     * lazily and unsynchronised (ke_shadow_init), and many threads making
-     * their first call at once can wipe each other's entries. That is a
-     * separate bug from the one tested here, and real titles initialise
-     * before they spawn threads. */
-    call(va_setevent, STACK_VA + 63 * 0x1000, 3, (uint32_t[]){ NO_OBJECT, 0, 0 });
-
     for (i = 0; i < nhogs; i++)
         bg[nbg++] = CreateThread(NULL, 0, hog, NULL, 0, NULL);
     for (i = 0; i < NHAMMERS; i++)

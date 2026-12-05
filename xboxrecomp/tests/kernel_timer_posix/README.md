@@ -42,10 +42,9 @@ old code in 48,000 waits. Three things widen it, and the test runs all three:
 Measured on a 12-core host, default build: the code before the fix failed 8 of 8 runs; the
 fixed code passed 15 of 15. A run takes 15 to 30 s on the fixed code.
 
-## First-call race, avoided on purpose
+## First-call race
 
-`ke_shadow_init` sets up the shadow-object table lazily and without a lock.
-Many threads making their first kernel call together can wipe each other's
-entries, which shows up here as a lost wakeup at iteration 0. That is a
-different bug from the one tested. The test makes one call from the main thread
-before it starts any other.
+`ke_shadow_init` sets up the shadow-object table lazily. The test starts all
+its threads with no earlier kernel call, so the first calls race. Before the
+init was made thread-safe, a loser could re-initialise the lock or lose
+entries, which shows up as a lost wakeup at iteration 0.

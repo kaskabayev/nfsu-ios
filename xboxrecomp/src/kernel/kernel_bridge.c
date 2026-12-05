@@ -7645,16 +7645,19 @@ static void bridge_RtlCaptureStackBackTrace(void)
 typedef struct { uint32_t guest_va; HANDLE host_handle; uint32_t in_use; } KE_SHADOW_SLOT;
 static KE_SHADOW_SLOT g_ke_shadow[KE_SHADOW_SIZE];
 static CRITICAL_SECTION g_ke_shadow_cs;
-static int g_ke_shadow_init;
+/* 0 = uninit, 1 = one thread is initialising, 2 = ready. */
+static volatile LONG g_ke_shadow_init;
 
 static void ke_shadow_init(void)
 {
-    if (g_ke_shadow_init)
+    if (InterlockedCompareExchange(&g_ke_shadow_init, 0, 0) == 2)
         return;
-    InitializeCriticalSection(&g_ke_shadow_cs);
-    /* Wipe any stale pointers from a prior lifecycle (defensive). */
-    memset(g_ke_shadow, 0, sizeof(g_ke_shadow));
-    g_ke_shadow_init = 1;
+    if (InterlockedCompareExchange(&g_ke_shadow_init, 1, 0) == 0) {
+        InitializeCriticalSection(&g_ke_shadow_cs);
+        InterlockedExchange(&g_ke_shadow_init, 2);
+    }
+    while (InterlockedCompareExchange(&g_ke_shadow_init, 0, 0) != 2)
+        Sleep(0);
 }
 
 /* Insert a mapping guest_va -> host HANDLE. Replaces any prior mapping for
